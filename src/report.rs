@@ -1,0 +1,160 @@
+use crate::media::Media;
+use anyhow::{Context, Result, ensure};
+use serde::Serialize;
+
+#[derive(Default, Serialize)]
+pub struct Snapshot {
+    pub project: String,
+    pub left: String,
+    pub right: String,
+    pub base: String,
+    pub head: String,
+    pub merge_base: bool,
+    pub files: Vec<File>,
+    pub patch: Option<String>,
+}
+
+#[derive(Default, Serialize)]
+pub struct File {
+    pub path: String,
+    pub from: Option<String>,
+    pub kind: char,
+    pub modes: Option<String>,
+    pub note: Option<&'static str>,
+    pub before: Vec<String>,
+    pub edits: Vec<Edit>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub media: Option<Media>,
+    #[serde(skip)]
+    pub blob: String,
+    #[serde(skip)]
+    pub new_blob: String,
+}
+
+// Positions are zero-based in the old file. A replacement is a single navigation stop.
+#[derive(Serialize, Debug, Default, PartialEq)]
+pub struct Edit(pub usize, pub usize, pub Vec<String>);
+
+impl File {
+    pub fn parse_patch(&mut self, patch: &str) -> Result<()> {
+        let mut old = 0;
+        let mut in_hunk = false;
+        let mut group = false;
+        for line in patch.split_terminator('\n') {
+            if line.starts_with("diff --git ") {
+                in_hunk = false;
+            } else if line.starts_with("Binary files ") || line == "GIT binary patch" {
+                self.note = Some("binary");
+                return Ok(());
+            } else if let Some(header) = line.strip_prefix("@@ -") {
+                // In a zero-length range Git names the line *before* an insertion.
+                let range = header.split_once(' ').context("Missing new range")?.0;
+                let (start, len) = range.split_once(',').unwrap_or((range, "1"));
+                old = start
+                    .parse::<usize>()?
+                    .saturating_sub(usize::from(len != "0"));
+                in_hunk = true;
+                group = false;
+            } else if in_hunk {
+                let Some(sign) = line.as_bytes().first() else {
+                    continue;
+                };
+                match sign {
+                    b' ' => {
+                        old += 1;
+                        group = false;
+                    }
+                    b'+' | b'-' => {
+                        if !group {
+                            self.edits.push(Edit(old, 0, Vec::new()));
+                            group = true;
+                        }
+                        let edit = self.edits.last_mut().unwrap();
+                        if *sign == b'-' {
+                            edit.1 += 1;
+                            old += 1;
+                        } else {
+                            edit.2.push(line[1..].trim_end_matches('\r').to_owned());
+                        }
+                    }
+                    // Git can put this marker between the removed and added lines.
+                    b'\\' => {}
+                    _ => anyhow::bail!("Unexpected line inside Git hunk"),
+                }
+            }
+        }
+        Ok(())
+    }
+
+    pub fn load_before(&mut self, bytes: &[u8]) -> Result<()> {
+        if bytes.contains(&0) {
+            self.note = Some("binary");
+        } else if let Ok(content) = std::str::from_utf8(bytes) {
+            self.before = content.lines().map(String::from).collect();
+            let mut end = 0;
+            for Edit(start, count, _) in &self.edits {
+                ensure!(
+                    *start >= end && start + count <= self.before.len(),
+                    "Inconsistent change ranges in {}",
+                    self.path
+                );
+                end = start + count;
+            }
+        } else {
+            self.note = Some("encoding");
+        }
+        Ok(())
+    }
+}
+
+pub fn render(snapshot: &Snapshot) -> Result<String> {
+    // The payload goes into a script data block. File contents may contain closing tags.
+    let json = serde_json::to_string(snapshot)?.replace('<', "\\u003c");
+    Ok(include_str!("../assets/index.html")
+        .replace("/* STYLE */", include_str!("../assets/theme.css"))
+        .replace("/* PREVIEW_STYLE */", include_str!("../assets/preview.css"))
+        .replace("/* LANGUAGES */", include_str!("../assets/languages.js"))
+        .replace("/* PREVIEWS */", include_str!("../assets/preview.js"))
+        .replace("/* VIEWER */", include_str!("../assets/viewer.js"))
+        .replacen("/* SNAPSHOT */", &json, 1))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_insertions_context_and_removals() {
+        let mut f = File::default();
+        f.parse_patch("@@ -0,0 +1 @@\n+head\n@@ -2,4 +3,4 @@ fn a()\n same\n---before\n+++after\n middle\n-last\n\\ No newline at end of file\n+done\n").unwrap();
+        assert_eq!(
+            f.edits,
+            [
+                Edit(0, 0, vec!["head".into()]),
+                Edit(2, 1, vec!["++after".into()]),
+                Edit(4, 1, vec!["done".into()]),
+            ]
+        );
+    }
+
+    #[test]
+    fn untrusted_sources_are_data() {
+        let snap = Snapshot {
+            project: "</script><img src=x>".into(),
+            ..Default::default()
+        };
+        let html = render(&snap).unwrap();
+        assert!(!html.contains("</script><img"));
+        assert!(html.contains("\\u003c/script>"));
+    }
+
+    #[test]
+    fn handles_crlf_and_missing_trailing_newline() {
+        let mut f = File::default();
+        f.parse_patch("@@ -1 +1 @@\n-abc\r\n+def\n\\ No newline at end of file\n")
+            .unwrap();
+        f.load_before(b"abc\r\n").unwrap();
+        assert_eq!(f.before, ["abc"]);
+        assert_eq!(f.edits, [Edit(0, 1, vec!["def".into()])]);
+    }
+}

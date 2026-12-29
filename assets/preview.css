@@ -1,0 +1,45 @@
+#textControls {display:contents}
+.tools {overflow-x:auto; flex:none}
+#previewControls, .imageZoom {display:flex; align-items:center; gap:3px; flex:none}
+.imageZoom {margin-left:10px; font-size:12px}
+.imageZoom button:nth-child(2) {min-width:50px; font-variant-numeric:tabular-nums}
+.imageZoom button:last-child {padding-inline:10px}
+#preview {display:flex; flex-direction:column; min-height:0; flex:1}
+.panes {display:grid; grid-template-rows:minmax(0,1fr); min-height:0; flex:1; background:var(--edge)}
+.panes:not(.grid) {grid-template-columns:minmax(0,1fr)}
+.panes.grid > :last-child {grid-column:3}
+.panes iframe {width:100%; height:100%; border:0; background:white; color-scheme:light}
+.picture {display:flex; flex-direction:column; background:var(--bg); min-height:0}
+.caption {padding:10px 16px; background:var(--panel); font:12px var(--mono); color:var(--dim); text-align:center}
+.stage {overflow:auto; display:flex; flex:1; padding:16px; min-height:0; align-items:flex-start; background:var(--bg)}
+.stage > img {max-width:100%; margin:auto}
+.board {position:relative; margin:auto; flex:none; box-shadow:0 2px 16px #0004;
+  background:repeating-conic-gradient(#414752 0 25%, #343942 0 50%) 0 0/24px 24px}
+.board .layer, .board img, .board canvas {position:absolute; inset:0; width:100%; height:100%}
+.magnified {image-rendering:pixelated}
+.swipe .layer:first-child {clip-path:inset(0 0 0 var(--pos))}
+.swipe .layer:nth-child(2) {clip-path:inset(0 calc(100% - var(--pos)) 0 0)}
+.swipe input {position:absolute; inset:0; width:100%; height:100%; opacity:0; cursor:ew-resize; margin:0}
+.swipe::before, .swipe::after {position:absolute; z-index:1; left:var(--pos); transform:translateX(-50%); pointer-events:none}
+.swipe::before {content:''; top:0; bottom:0; width:2px; background:white; box-shadow:0 0 5px #0008}
+.swipe::after {content:'‹ ›'; top:calc(50% - 17px); border-radius:50%; font:bold 21px/32px system-ui;
+  text-align:center; width:34px; height:34px; color:#152529; background:white; box-shadow:0 0 8px #0005}
+.swipe:focus-within::after {outline:3px solid var(--blue)}
+.specimenTools {display:flex; align-items:center; gap:15px; padding:12px 18px; border-bottom:1px solid var(--border)}
+.specimenTools input[type=text] {flex:1; padding:7px 10px; border:1px solid #49515e; border-radius:5px}
+.specimenTools input[type=range] {width:min(24%,180px); accent-color:var(--accent)}
+.specimenTools output {font:12px var(--mono); white-space:nowrap}
+.samples {overflow:auto; grid-template-rows:repeat(4,max-content) minmax(max-content,1fr)}
+.specimen {grid-row:1 / -1; display:grid; grid-template-rows:subgrid; grid-template-columns:minmax(0,1fr);
+  padding:clamp(16px,2.4vw,48px); background:var(--bg); font-size:var(--specimenSize);
+  line-height:1.35; overflow-wrap:anywhere; color:#eef2f8}
+.specimen .caption {background:none; text-align:left; padding:0}
+.specimen > div + div {padding:20px 0}
+.specimen > div + div + div {border-top:1px solid var(--border)}
+.specimen .sample {font-size:1.6em; color:var(--accent)}
+.customText .sample {font-size:var(--specimenSize)}
+@media (max-width:740px) {
+  .specimenTools {gap:6px; padding:8px}
+  .imageZoom {margin-left:3px}
+  .specimen .sample {font-size:1.2em}
+}

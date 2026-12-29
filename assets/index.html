@@ -1,0 +1,103 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; img-src data:; font-src data:; frame-src about:; base-uri 'none'; form-action 'none'">
+  <title>Trench</title>
+  <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='8' fill='%231a252d'/%3E%3Cpath d='M6 7h20l-3 5H9zm7 7h6v10l-6 3z' fill='%236ad3c5'/%3E%3C/svg%3E">
+  <style>/* STYLE */
+  /* PREVIEW_STYLE */</style>
+</head>
+<body>
+  <header>
+    <div class="brand">
+      <svg viewBox="0 0 30 30" aria-hidden="true"><path fill="#79decd" d="M1 4h28l-4 6H5zM11 13h8v11l-8 4z"/></svg>Trench
+    </div>
+    <span class="sep"></span>
+    <span id="project"></span>
+    <div id="refs"></div>
+    <div class="space"></div>
+    <button id="locale"></button>
+    <button data-icon="keys" id="shortcuts" data-title="keys"></button>
+    <span class="sep"></span>
+    <button id="download" data-title="download" data-icon="download">.diff</button>
+  </header>
+  <main>
+    <nav>
+      <button id="panel" data-icon="tree" data-title="panel"></button>
+      <button id="search" data-icon="search" data-title="search"></button>
+    </nav>
+    <aside>
+      <div class="heading">
+        <strong data-msg="changes"></strong><span id="count"></span>
+        <div class="space"></div>
+        <button id="expand" data-icon="expand" data-title="expand"></button>
+        <button id="collapse" data-icon="collapse" data-title="collapse"></button>
+      </div>
+      <div class="query">
+        <span data-icon="search"></span>
+        <input id="q" type="search" spellcheck="false" autocomplete="off">
+        <button id="clear" data-icon="close" data-title="clear"></button>
+      </div>
+      <div id="filters"></div>
+      <div id="tree"></div>
+      <div class="summary"><span id="total"></span><span class="space"></span><span id="numbers"></span></div>
+    </aside>
+    <div id="drag" role="separator" aria-orientation="vertical"></div>
+    <article>
+      <div id="tabs"></div>
+      <div class="tools">
+        <div id="presentation" class="switch" hidden></div>
+        <div id="textControls">
+          <button id="prev" data-icon="up" data-title="prev"></button>
+          <span id="counter"></span>
+          <button id="next" data-icon="down" data-title="next"></button>
+          <span class="sep"></span>
+          <div class="switch">
+            <button id="split" data-msg="split" data-icon="split"></button>
+            <button id="unified" data-msg="unified" data-icon="unified"></button>
+          </div>
+        </div>
+        <div id="previewControls" hidden></div>
+        <span class="space"></span>
+        <span id="stats"></span>
+        <button id="fold" data-icon="collapse" data-title="fold"></button>
+        <button id="wrap" data-icon="wrap" data-title="wrap"></button>
+        <span class="sep optional"></span>
+        <button class="optional" data-icon="back" id="back" data-title="back"></button>
+        <button class="optional" data-icon="forward" id="forward" data-title="forward"></button>
+      </div>
+      <div class="crumb"><div id="path"></div><button id="copy" data-icon="copy" data-title="copy"></button></div>
+      <div id="versions"></div>
+      <section id="preview" hidden></section>
+      <div id="view" tabindex="0"><div id="doc"></div></div>
+    </article>
+    <div id="empty" hidden><span data-icon="check"></span><strong data-msg="clean"></strong><span data-msg="noChanges"></span></div>
+  </main>
+  <footer>
+    <span id="status"></span>
+    <span class="space"></span>
+    <span class="keys" data-msg="hint"></span>
+    <span class="space"></span>
+    <div class="zoom">
+      <button id="smaller" data-title="smaller">−</button>
+      <span id="size"></span>
+      <button id="bigger" data-title="bigger">+</button>
+    </div>
+    <span id="language"></span>
+    <span id="branch"></span>
+  </footer>
+  <dialog id="help">
+    <div class="heading"><strong data-msg="keys"></strong><span class="space"></span><button id="dismiss" data-icon="close" data-title="close"></button></div>
+    <div id="bindings"></div>
+  </dialog>
+  <script id="snapshot" type="application/json">/* SNAPSHOT */</script>
+  <script>
+    "use strict";
+    /* LANGUAGES */
+    /* PREVIEWS */
+    /* VIEWER */
+  </script>
+</body>
+</html>

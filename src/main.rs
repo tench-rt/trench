@@ -1,0 +1,198 @@
+mod git;
+mod media;
+mod report;
+
+use anyhow::{Context, Result, bail, ensure};
+use std::io::Write;
+use std::path::{Path, PathBuf};
+use std::process::Command;
+
+const HELP: &str = "\
+Trench  •  Local Git diff viewer
+
+Usage: trench [OPTIONS] [BASE [HEAD]] [-- PATH...]
+
+  trench                          Tracked changes since HEAD, staged and unstaged
+  trench -u                       Include untracked, non-ignored files
+  trench --staged                 Compare HEAD to the index
+  trench --unstaged               Compare the index to the working tree
+  trench main                     Compare main to the working tree
+  trench main HEAD                Compare two revisions (also main..HEAD)
+  trench main...HEAD              Compare from their merge base
+  trench HEAD~1 HEAD -- src       Limit the comparison to a path
+
+  -C, --repo DIR                  Select a repository
+  -o, --output FILE.html          Save a snapshot instead of using a temporary path
+      --no-open                   Print the report path without opening a browser
+  -h, --help                      Show help
+  -V, --version                   Show version
+
+Paths after -- are relative to the repository root. Reports include file contents.";
+
+#[derive(Default)]
+struct Options {
+    repo: PathBuf,
+    output: Option<PathBuf>,
+    no_open: bool,
+    untracked: bool,
+    staged: bool,
+    unstaged: bool,
+    refs: Vec<String>,
+    paths: Vec<String>,
+}
+
+impl Options {
+    fn parse(args: impl IntoIterator<Item = String>) -> Result<Self> {
+        let mut options = Self {
+            repo: ".".into(),
+            ..Self::default()
+        };
+        let mut args = args.into_iter();
+        while let Some(arg) = args.next() {
+            match arg.as_str() {
+                "-h" | "--help" => {
+                    println!("{HELP}");
+                    std::process::exit(0);
+                }
+                "-V" | "--version" => {
+                    println!("trench {}", env!("CARGO_PKG_VERSION"));
+                    std::process::exit(0);
+                }
+                "-C" | "--repo" => {
+                    options.repo = args.next().context("Expected a repository path")?.into()
+                }
+                "-o" | "--output" => {
+                    options.output = Some(args.next().context("Expected an HTML path")?.into())
+                }
+                "--no-open" => options.no_open = true,
+                "-u" | "--untracked" => options.untracked = true,
+                "--staged" | "--cached" => options.staged = true,
+                "--unstaged" => options.unstaged = true,
+                "--" => {
+                    options.paths = args.collect();
+                    break;
+                }
+                _ if arg.starts_with('-') => bail!("Unknown option {arg}. Run trench --help"),
+                _ => options.refs.push(arg),
+            }
+        }
+        let refs = &options.refs;
+        ensure!(
+            refs.len() <= 2,
+            "Expected at most two revisions. Use -- before paths"
+        );
+        let range = refs.iter().any(|r| r.contains(".."));
+        ensure!(!range || refs.len() == 1, "Use a revision range on its own");
+        ensure!(
+            !options.unstaged || (refs.is_empty() && !options.staged),
+            "--unstaged compares the index to the working tree"
+        );
+        ensure!(
+            !options.staged || (!range && refs.len() <= 1),
+            "--staged takes at most one base revision"
+        );
+        ensure!(
+            !options.untracked || (!options.staged && refs.len() < 2 && !range),
+            "--untracked requires a working tree comparison"
+        );
+        Ok(options)
+    }
+}
+
+fn save(html: &str, path: Option<&Path>) -> Result<PathBuf> {
+    let mut builder = tempfile::Builder::new();
+    builder.prefix("trench-").suffix(".html");
+    if let Some(path) = path {
+        ensure!(
+            path.extension()
+                .is_some_and(|ext| ext.eq_ignore_ascii_case("html")),
+            "Choose an output path ending in .html"
+        );
+        let path = std::path::absolute(path)?;
+        let mut file = builder.tempfile_in(path.parent().context("Missing output directory")?)?;
+        file.write_all(html.as_bytes())?;
+        file.persist_noclobber(&path).with_context(|| {
+            format!("Cannot save {}. Choose an unused filename", path.display())
+        })?;
+        return Ok(path);
+    }
+    let mut file = builder.tempfile()?;
+    file.write_all(html.as_bytes())?;
+    Ok(file.keep()?.1)
+}
+
+fn open(path: &Path) -> Result<()> {
+    #[cfg(target_os = "windows")]
+    let program = "explorer.exe";
+    #[cfg(target_os = "macos")]
+    let program = "open";
+    #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+    let program = "xdg-open";
+    let status = Command::new(program).arg(path).status()?;
+    #[cfg(not(target_os = "windows"))]
+    ensure!(status.success(), "The desktop did not open the report");
+    #[cfg(target_os = "windows")]
+    let _ = status;
+    Ok(())
+}
+
+fn main() -> Result<()> {
+    let opt = Options::parse(std::env::args().skip(1))?;
+    let snapshot = git::collect(&opt)?;
+    let html = report::render(&snapshot)?;
+    let path = save(&html, opt.output.as_deref())?;
+    println!("{}", path.display());
+    if !opt.no_open {
+        open(&path).context("Open the saved HTML file manually")?;
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn parse(args: &[&str]) -> Result<Options> {
+        Options::parse(args.iter().map(|s| s.to_string()))
+    }
+
+    #[test]
+    fn separates_paths_and_revisions() {
+        let opts = parse(&[
+            "-C",
+            "folder",
+            "--no-open",
+            "main...HEAD",
+            "--",
+            "-x",
+            "a b",
+        ])
+        .unwrap();
+        assert_eq!(opts.refs, ["main...HEAD"]);
+        assert_eq!(opts.paths, ["-x", "a b"]);
+        assert!(opts.no_open);
+    }
+
+    #[test]
+    fn rejects_ambiguous_comparisons() {
+        for args in [
+            &["--staged", "--unstaged"][..],
+            &["-u", "A..B"],
+            &["A", "B", "C"],
+            &["--staged", "A", "B"],
+            &["--unstaged", "A"],
+            &["--unknown"],
+        ] {
+            assert!(parse(args).is_err());
+        }
+    }
+
+    #[test]
+    fn does_not_overwrite_a_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("view.html");
+        save("one", Some(&path)).unwrap();
+        assert!(save("two", Some(&path)).is_err());
+        assert_eq!(std::fs::read_to_string(path).unwrap(), "one");
+    }
+}
