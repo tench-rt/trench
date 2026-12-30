@@ -1,4 +1,5 @@
 mod git;
+mod history;
 mod media;
 mod report;
 mod review;
@@ -27,6 +28,7 @@ Usage: trench [OPTIONS] [BASE [HEAD]] [-- PATH...]
       --project                   Serve locally for jumps to tracked imports outside the diff
       --wait                      Include --project and wait for browser review. Print JSON
                                   (0 approved, 2 changes requested, 3 cancelled, 1 error)
+      --no-history                Do not read or save review history, progress or drafts
       --no-open                   Print the path (or private live URL on stderr)
   -h, --help                      Show help
   -V, --version                   Show version
@@ -40,6 +42,7 @@ struct Options {
     no_open: bool,
     wait: bool,
     project: bool,
+    no_history: bool,
     untracked: bool,
     staged: bool,
     unstaged: bool,
@@ -73,6 +76,7 @@ impl Options {
                 "--no-open" => options.no_open = true,
                 "--wait" => options.wait = true,
                 "--project" => options.project = true,
+                "--no-history" => options.no_history = true,
                 "-u" | "--untracked" => options.untracked = true,
                 "--staged" | "--cached" => options.staged = true,
                 "--unstaged" => options.unstaged = true,
@@ -111,7 +115,10 @@ impl Options {
     }
 }
 
-fn save(html: &str, path: Option<&Path>) -> Result<PathBuf> {
+fn save(
+    path: Option<&Path>,
+    write: impl FnOnce(&mut std::fs::File) -> Result<()>,
+) -> Result<PathBuf> {
     let mut builder = tempfile::Builder::new();
     builder.prefix("trench-").suffix(".html");
     if let Some(path) = path {
@@ -122,14 +129,14 @@ fn save(html: &str, path: Option<&Path>) -> Result<PathBuf> {
         );
         let path = std::path::absolute(path)?;
         let mut file = builder.tempfile_in(path.parent().context("Missing output directory")?)?;
-        file.write_all(html.as_bytes())?;
+        write(file.as_file_mut())?;
         file.persist_noclobber(&path).with_context(|| {
             format!("Cannot save {}. Choose an unused filename", path.display())
         })?;
         return Ok(path);
     }
     let mut file = builder.tempfile()?;
-    file.write_all(html.as_bytes())?;
+    write(file.as_file_mut())?;
     Ok(file.keep()?.1)
 }
 
@@ -159,8 +166,17 @@ fn main() -> Result<ExitCode> {
     if opt.wait || opt.project {
         return review::run(&opt, &snapshot);
     }
-    let html = report::render(&snapshot)?;
-    let path = save(&html, opt.output.as_deref())?;
+    let path = save(opt.output.as_deref(), |file| {
+        let mut writer = std::io::BufWriter::new(file);
+        report::write_page(
+            &mut writer,
+            &snapshot,
+            None,
+            &serde_json::json!({"disabled": opt.no_history}),
+        )?;
+        writer.flush()?;
+        Ok(())
+    })?;
     println!("{}", path.display());
     if !opt.no_open {
         open(&path).context("Open the saved HTML file manually")?;
@@ -212,8 +228,8 @@ mod tests {
     fn does_not_overwrite_a_file() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("view.html");
-        save("one", Some(&path)).unwrap();
-        assert!(save("two", Some(&path)).is_err());
+        save(Some(&path), |file| Ok(file.write_all(b"one")?)).unwrap();
+        assert!(save(Some(&path), |file| Ok(file.write_all(b"two")?)).is_err());
         assert_eq!(std::fs::read_to_string(path).unwrap(), "one");
     }
 }

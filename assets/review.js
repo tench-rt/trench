@@ -1,5 +1,7 @@
-function postReview(payload) {
-  return fetch(location.href,{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(payload)});
+function postReview(payload, keepalive=false) {
+  const body = JSON.stringify(payload);
+  return fetch(location.href,{keepalive:keepalive && new Blob([body]).size<65536,
+    method:'POST',headers:{'Content-Type':'application/json'},body});
 }
 
 function initReview() {
@@ -10,7 +12,15 @@ function initReview() {
     addComment: ['Comment on line', 'Комментарий к строке'],
     lineComments: ['Line comments', 'Комментарии к строкам'],
     generalComment: ['General comment (optional)', 'Общий комментарий (необязательно)'],
+    reviewScope: ['Your decision applies to the full diff, including hidden changes.',
+      'Решение относится ко всему diff, включая скрытые изменения.'],
     writeComment: ['Leave a comment for the agent…', 'Оставьте комментарий для агента…'],
+    suggestion: ['Suggest replacement','Предложить замену'],
+    removeSuggestion: ['Remove suggestion','Убрать замену'],
+    replacement: ['Replacement code','Код замены'], deleteLines: ['Delete selected lines','Удалить выбранные строки'],
+    rangeHint: ['Shift-click another number for a range','Shift + клик по второму номеру для диапазона'],
+    historyUnavailable: ['Local history unavailable','Локальная история недоступна'],
+    restored: ['Draft restored for this diff','Черновик этого ревью восстановлен'],
     saveComment: ['Done', 'Готово'], editComment: ['Edit', 'Изменить'],
     deleteComment: ['Delete', 'Удалить'], discardEdit: ['Cancel', 'Отмена'],
     noComments: ['No comments. Approving lets the agent proceed.',
@@ -38,26 +48,68 @@ function initReview() {
   submit.hidden = !waiting;
   $('finish').hidden = waiting;
   $('finish').onclick = () => decide({decision:'finished'});
-  if (!waiting) return null;
-
   const originalHint = messages.hint;
-  messages.hint = ['Click a line number to comment · F7 next change',
-    'Нажмите на номер строки для комментария · F7 следующее изменение'];
-
-  // Each private review URL has its own draft in this browser tab.
   const key = 'trench:' + location.pathname;
-  let notes = [], editing = null, previous = '';
-  try {
-    const draft = JSON.parse(sessionStorage.getItem(key));
-    if (draft) {
-      notes = draft.notes;
-      general.value = draft.general;
+  let notes = [], editing = null, previous, anchor;
+  let queue, saving, finished = false, warned = false;
+  let draft = resume.progress;
+  if (!resume.disabled) {
+    try { draft = JSON.parse(sessionStorage.getItem(key)) || draft; } catch {}
+  }
+  if (draft) {
+    viewed.clear();
+    for (const id of draft.viewed) viewed.add(id);
+    for (const note of draft.notes) {
+      const file = snapshot.files.find(f=>sidePath(f,note.side==='old')===note.path &&
+        f.kind !== (note.side==='old' ? 'A' : 'D'));
+      if (file) notes.push({...note,file:file.index});
     }
-  } catch {}
-  const path = note => sidePath(files[note.file],note.side === 'old');
-  const position = note => t(note.side === 'old' ? 'before' : 'after') + ' · ' + note.line;
-  const pending = () => notes.filter(note => note.text.trim());
-  function update() {
+    general.value = draft.general;
+  }
+  const path = note => sidePath(snapshot.files[note.file],note.side === 'old');
+  const end = note => note.end_line || note.line;
+  const position = note => t(note.side === 'old' ? 'before' : 'after') + ' · ' + note.line
+    + (note.end_line ? '–'+note.end_line : '');
+  const valid = note => note.text.trim() || note.suggestion !== undefined;
+  const pending = () => notes.filter(valid);
+  function comment(note, trim) {
+    return {path:path(note),side:note.side,line:note.line,end_line:note.end_line,
+      text:trim ? note.text.trim() : note.text,suggestion:note.suggestion};
+  }
+
+  // At most one write in flight. Coalesce input events without losing the last
+  // keystroke. Session storage also covers a reload while the POST is pending.
+  async function flush() {
+    while (queue && !finished) {
+      const save = queue;
+      queue = null;
+      try {
+        const response = await postReview({save},true);
+        if (!response.ok) throw Error();
+      } catch {
+        if (!warned) notifyDefinition('historyUnavailable');
+        warned = true;
+      }
+    }
+    saving = null;
+  }
+  function persist() {
+    if (resume.disabled || finished || !document.body.dataset.live) return;
+    queue = {viewed:snapshot.files.filter(f=>viewed.has(f.id)).map(f=>f.id),
+      notes:pending().map(note=>comment(note,false)),general:general.value};
+    try { sessionStorage.setItem(key,JSON.stringify(queue)); } catch {}
+    if (!saving) saving = flush();
+  }
+  window.addEventListener('pagehide',()=>{
+    if (queue && !finished) postReview({save:queue},true).catch(()=>{});
+  });
+
+  if (!waiting) return {persist,draw(){}};
+  bindRounds();
+  messages.hint = ['Click a line number · Shift-click for a range · F7 next change',
+    'Клик по номеру строки · Shift + клик для диапазона · F7 следующее изменение'];
+
+  function update(save = true) {
     const lines = pending(), hasGeneral = !!general.value.trim();
     const count = lines.length + Number(hasGeneral);
     $('commentCount').textContent = count;
@@ -69,14 +121,11 @@ function initReview() {
     $('decisionHint').textContent = t(lines.length
       ? (hasGeneral ? 'withBoth' : 'withLines')
       : (hasGeneral ? 'withGeneral' : 'noComments'));
-    try {
-      if (count) sessionStorage.setItem(key,JSON.stringify({notes:lines,general:general.value}));
-      else sessionStorage.removeItem(key);
-    } catch {}
+    if (save) persist();
   }
 
   function gutter(line,side) {
-    const label = t('addComment') + ' ' + line + ' · ' + t(side === 'old' ? 'before' : 'after');
+    const label = t('addComment') + ' ' + line + ' · ' + t(side === 'old' ? 'before' : 'after') + ' · ' + t('rangeHint');
     return '<button class="ln" data-side="'+side+'" title="'+label+'" aria-label="'+label+'">'+line+'</button>';
   }
   function button(label, action) {
@@ -86,19 +135,29 @@ function initReview() {
     return el;
   }
   function edit(note) {
-    if (editing) endEdit();
-    if (!notes.includes(note)) notes.push(note);
-    editing = note;
-    previous = note.text;
+    if (editing !== note) {
+      endEdit();
+      previous = notes.includes(note) ? {...note} : null;
+      if (!previous) notes.push(note);
+      editing = note;
+      anchor = note.line;
+    }
     draw();
-    const input = doc.querySelector('.line-note textarea');
-    input.focus({preventScroll:true});
-    input.closest('.line-note').scrollIntoView({block:'nearest'});
+    let input = doc.querySelector('.line-note textarea');
+    if (!input) {
+      choose(active,{old:note.side==='old',line:end(note)});
+      input = doc.querySelector('.line-note textarea');
+    }
+    input?.focus({preventScroll:true});
+    input?.closest('.line-note').scrollIntoView({block:'nearest'});
   }
   function endEdit(discard = false) {
     if (!editing) return;
-    if (discard || !editing.text.trim()) editing.text = previous;
-    if (!editing.text.trim()) notes.splice(notes.indexOf(editing),1);
+    const at = notes.indexOf(editing);
+    if (discard || !valid(editing)) {
+      if (previous) notes[at] = previous;
+      else notes.splice(at,1);
+    }
     editing = null;
     update();
     draw();
@@ -116,7 +175,8 @@ function initReview() {
     if (inSummary) {
       const go = button('editComment',() => {
         dialog.close();
-        choose(files[note.file],{old:note.side === 'old',line:note.line});
+        if (sinceReview) $('full').click();
+        choose(snapshot.files[note.file],{old:note.side === 'old',line:end(note)});
         edit(note);
       });
       go.className = 'comment-link';
@@ -141,37 +201,99 @@ function initReview() {
       actions.className = 'actions';
       const done = button('saveComment',() => endEdit());
       done.className = 'save-comment';
-      done.disabled = !note.text.trim();
-      input.oninput = () => {
+      done.disabled = !valid(note);
+      const replace = document.createElement('textarea');
+      replace.className = 'suggestion-input';
+      replace.setAttribute('aria-label',t('replacement'));
+      replace.placeholder = t('deleteLines');
+      replace.spellcheck = false;
+      replace.rows = 4;
+      replace.hidden = note.suggestion === undefined;
+      replace.value = note.suggestion ?? '';
+      const toggle = button(replace.hidden ? 'suggestion' : 'removeSuggestion',()=>{
+        replace.hidden = !replace.hidden;
+        if (replace.hidden) {
+          delete note.suggestion;
+          input.focus();
+        } else {
+          const lines = sideLines(snapshot.files[note.file],note.side==='old');
+          note.suggestion = replace.value = lines.slice(note.line-1,end(note)).join('\n');
+          replace.focus();
+          replace.select();
+        }
+        toggle.textContent = t(replace.hidden ? 'suggestion' : 'removeSuggestion');
+        done.disabled = !valid(note);
+        update();
+      });
+      toggle.className = 'toggle-suggestion';
+      input.oninput = replace.oninput = () => {
         note.text = input.value;
-        done.disabled = !note.text.trim();
+        if (!replace.hidden) note.suggestion = replace.value;
+        done.disabled = !valid(note);
         update();
       };
-      input.onkeydown = event => {
+      input.onkeydown = replace.onkeydown = event => {
         if (event.isComposing) return;
         if (event.key === 'Escape') endEdit(true);
         else if (event.key === 'Enter' && (event.ctrlKey || event.metaKey)) done.click();
         else return;
         event.preventDefault();
       };
-      actions.append(button('discardEdit',() => endEdit(true)),done);
-      panel.append(input,actions);
+      actions.append(toggle,button('discardEdit',() => endEdit(true)),done);
+      panel.append(input,replace,actions);
     } else {
       if (!inSummary) heading.append(button('editComment',() => edit(note)));
       heading.append(button('deleteComment',() => remove(note)));
       const text = document.createElement('p');
       text.textContent = note.text.trim();
-      panel.append(text);
+      if (text.textContent) panel.append(text);
+      if (note.suggestion !== undefined) {
+        const replacement = document.createElement('pre');
+        replacement.className = 'suggestion';
+        replacement.textContent = note.suggestion || t('deleteLines');
+        panel.append(replacement);
+      }
     }
     return panel;
   }
 
-  function draw() {
-    doc.querySelectorAll('.line-note').forEach(el => el.remove());
-    if (!document.body.dataset.live || active.kind === 'context') return;
+  function here(note) {
+    return active.kind!=='context' && note.file === (sinceReview ? active.original : active.index)
+      && (!sinceReview || note.side==='new');
+  }
+  function revealNotes(file) {
+    if (!document.body.dataset.live || !fold) return;
     for (const note of notes) {
-      if (note.file !== active.index) continue;
-      const row = doc.querySelector('.row[data-'+note.side+'="'+note.line+'"]');
+      if (!here(note)) continue;
+      let pos = end(note)-1;
+      if (note.side==='new') {
+        for (const [x,n,y,m] of file.changes) {
+          if (y>=end(note)) break;
+          if (end(note)<=y+m) { pos = -1; break; }
+          pos += n-m;
+        }
+      }
+      if (pos>=0) expose(file,Math.max(0,pos-3),pos+4);
+    }
+  }
+  function draw(root = doc) {
+    root.querySelectorAll('.line-note').forEach(el => el.remove());
+    root.querySelectorAll('.in-range').forEach(el=>el.classList.remove('in-range'));
+    if (!document.body.dataset.live || !notes.length || active.kind==='context') return;
+    const rows = {old:new Map(),new:new Map()};
+    for (const row of root.querySelectorAll('.row')) {
+      for (const side of ['old','new']) {
+        if (row.dataset[side]) rows[side].set(Number(row.dataset[side]),row);
+      }
+    }
+    for (const note of notes) {
+      if (!here(note)) continue;
+      if (note.end_line) {
+        for (const [line,row] of rows[note.side]) {
+          if (line>=note.line && line<=end(note)) row.querySelector('[data-side="'+note.side+'"]')?.classList.add('in-range');
+        }
+      }
+      const row = rows[note.side].get(end(note));
       if (!row) continue;
       let block = row.nextElementSibling;
       if (!block?.classList.contains('line-note')) {
@@ -186,15 +308,27 @@ function initReview() {
     }
   }
 
+  doc.addEventListener('mousedown',event=>{
+    if (event.shiftKey && event.target.closest('button.ln')) event.preventDefault();
+  });
   doc.addEventListener('click', event => {
     const gutter = event.target.closest('button.ln[data-side]');
     if (!gutter || !document.body.dataset.live) return;
     const side = gutter.dataset.side;
-    edit({file:active.index,side,line:Number(gutter.closest('.row').dataset[side]),text:''});
+    const line = Number(gutter.closest('.row').dataset[side]);
+    if (event.shiftKey && editing && here(editing) && editing.side===side) {
+      editing.line = Math.min(anchor,line);
+      editing.end_line = line===anchor ? undefined : Math.max(anchor,line);
+      edit(editing);
+      update();
+      return;
+    }
+    edit({file:sinceReview ? active.original : active.index,side,line,text:''});
   });
   function summary() {
+    $('reviewScope').hidden = !sinceReview && !ignoreSpace && visible.length===snapshot.files.length;
     $('pending').replaceChildren(...pending().map(note => card(note,true)));
-    update();
+    update(false);
   }
   submit.onclick = () => {
     endEdit();
@@ -202,11 +336,9 @@ function initReview() {
     dialog.showModal();
   };
   $('dismissResponse').onclick = () => dialog.close();
-  general.oninput = update;
+  general.oninput = () => update();
   $('send').onclick = () => {
-    const comments = pending().map(note => ({
-      path:path(note),side:note.side,line:note.line,text:note.text.trim()
-    }));
+    const comments = pending().map(note=>comment(note,true));
     const text = general.value.trim();
     const payload = {decision:comments.length || text ? 'changes_requested' : 'approved',comments};
     if (text) payload.general_comment = text;
@@ -230,6 +362,7 @@ function initReview() {
     }
     let result = 'disconnected';
     try {
+      await saving;
       const reply = await postReview(payload);
       if (reply.ok) {
         result = payload.decision;
@@ -258,8 +391,17 @@ function initReview() {
     } else {
       dialog.close();
     }
+    finished = true;
     delete document.body.dataset.live;
-    if (!view.hidden) render();
+    // Keep the highlighted source and scroll position when the server exits.
+    for (const block of doc.querySelectorAll('.line-note')) block.remove();
+    for (const button of doc.querySelectorAll('button.ln')) {
+      const label = document.createElement('span');
+      label.className = 'ln';
+      label.textContent = button.textContent;
+      button.replaceWith(label);
+    }
+    if (!sinceReview) $('round').hidden = true;
     buttons.forEach(button => button.hidden = true);
     const output = $('outcome');
     output.dataset.msg = result;
@@ -272,6 +414,7 @@ function initReview() {
       document.querySelector('.keys').textContent = t('hint');
     }
   }
-  update();
-  return {gutter,draw};
+  update(false);
+  if (pending().length || general.value.trim()) notifyDefinition('restored');
+  return {gutter,draw,revealNotes,persist,endEdit,translate:()=>update(false)};
 }

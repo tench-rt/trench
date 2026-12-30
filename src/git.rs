@@ -2,7 +2,7 @@ use crate::Options;
 use crate::media::Media;
 use crate::report::{File, Snapshot};
 use anyhow::{Context, Result, ensure};
-use std::io::Write;
+use std::io::{BufRead, BufReader, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
 
@@ -52,6 +52,7 @@ fn revision(root: &Path, name: &str) -> Result<String> {
 fn comparison(root: &Path, opt: &Options, out: &mut Snapshot) -> Result<Vec<String>> {
     let branch = query(root, &["symbolic-ref", "--quiet", "--short", "HEAD"])
         .unwrap_or_else(|_| "HEAD".into());
+    out.branch.clone_from(&branch);
     let label = |r: &str| {
         if r == "HEAD" {
             branch.clone()
@@ -108,8 +109,7 @@ fn comparison(root: &Path, opt: &Options, out: &mut Snapshot) -> Result<Vec<Stri
     Ok(args)
 }
 
-fn diff(root: &Path, no_index: bool, revs: &[String], paths: &[String]) -> Result<Vec<u8>> {
-    let mut cmd = git(root);
+fn diff(mut cmd: Command, no_index: bool, revs: &[String], paths: &[String]) -> Result<Vec<u8>> {
     cmd.arg("diff");
     if no_index {
         cmd.arg("--no-index");
@@ -230,6 +230,14 @@ fn append(mut bytes: &[u8], out: &mut Snapshot) -> Result<()> {
         let end = sections
             .next()
             .with_context(|| format!("Missing patch for {}", f.path))?;
+        // Include both paths, modes, the full object IDs and any missing final newline.
+        // A pure rename can omit the index line, so include the original blob as well.
+        f.id = blake3::Hasher::new()
+            .update(f.blob.as_bytes())
+            .update(&bytes[at..end])
+            .finalize()
+            .to_hex()
+            .to_string();
         if f.note.is_none() {
             if let Ok(patch) = std::str::from_utf8(&bytes[at..end]) {
                 f.parse_patch(patch)
@@ -285,31 +293,41 @@ fn load_blobs(root: &Path, files: &mut [File], worktree: bool) -> Result<()> {
         .args(["cat-file", "--batch"])
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
         .spawn()?;
     let mut input = child.stdin.take().context("Cannot write Git input")?;
     // Drain stdout while sending the IDs to avoid filling the pipe on large comparisons.
     let sender = std::thread::spawn(move || input.write_all(&ids));
-    let output = child.wait_with_output()?;
+    let pipe = child.stdout.take().context("Cannot read Git output")?;
+    let read = read_blobs(BufReader::new(pipe), files, requests);
+    let status = child.wait()?;
     sender
         .join()
         .map_err(|_| anyhow::anyhow!("Git input thread failed"))??;
-    let bytes = checked(output)?;
-    let mut data = bytes.as_slice();
+    read?;
+    ensure!(status.success(), "Git cat-file exited with {status}");
+    Ok(())
+}
+
+fn read_blobs(
+    mut reader: impl BufRead,
+    files: &mut [File],
+    requests: Vec<(usize, usize)>,
+) -> Result<()> {
+    let mut header = String::new();
+    let mut data = Vec::new();
     for (index, side) in requests {
         let f = &mut files[index];
         let object = if side == 0 { &f.blob } else { &f.new_blob };
-        let header = data
-            .iter()
-            .position(|&b| b == b'\n')
-            .context("Missing blob header")?;
-        let line = std::str::from_utf8(&data[..header])?;
-        let len = line
+        header.clear();
+        reader.read_line(&mut header)?;
+        let len = header
+            .trim_end()
             .strip_prefix(&format!("{object} blob "))
             .with_context(|| format!("Cannot read Git blob for {}", f.path))?
             .parse::<usize>()?;
-        data = &data[header + 1..];
-        ensure!(data.get(len) == Some(&b'\n'), "Incomplete file from Git");
+        data.resize(len.checked_add(1).context("Invalid blob size")?, 0);
+        reader.read_exact(&mut data)?;
+        ensure!(data[len] == b'\n', "Incomplete file from Git");
         if side == 0 && f.note.is_none() {
             f.load_before(&data[..len])?;
         }
@@ -321,14 +339,74 @@ fn load_blobs(root: &Path, files: &mut [File], worktree: bool) -> Result<()> {
             };
             media.set(side, path, &data[..len]);
         }
-        data = &data[len + 1..];
     }
     Ok(())
+}
+
+// Keep untracked files separate from the user's comparison. Combining the two
+// could turn an unrelated deletion and addition into a rename.
+fn untracked_batch(root: &Path, names: &[String]) -> Result<Snapshot> {
+    let tmp = tempfile::tempdir()?;
+    let index = tmp.path().join("index");
+    let objects = tmp.path().join("objects");
+    std::fs::create_dir(&objects)?;
+    let isolated = || {
+        let mut cmd = git(root);
+        cmd.env("GIT_INDEX_FILE", &index)
+            .env("GIT_OBJECT_DIRECTORY", &objects)
+            .env("GIT_LITERAL_PATHSPECS", "1")
+            // --no-index reports the filesystem mode, even with core.fileMode=false.
+            .args([
+                "-c",
+                "core.fileMode=true",
+                "-c",
+                "core.hooksPath=/dev/null",
+                "-c",
+                "core.splitIndex=false",
+            ]);
+        cmd
+    };
+    let mut add = isolated()
+        .args([
+            "add",
+            "-N",
+            "-f",
+            "--pathspec-from-file=-",
+            "--pathspec-file-nul",
+        ])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()?;
+    let mut input = add.stdin.take().context("Missing Git stdin")?;
+    let paths = names.join("\0");
+    let sender = std::thread::spawn(move || {
+        input.write_all(paths.as_bytes())?;
+        input.write_all(&[0])
+    });
+    let result = add.wait_with_output()?;
+    sender
+        .join()
+        .map_err(|_| anyhow::anyhow!("Git input thread failed"))??;
+    checked(result)?;
+    let mut batch = Snapshot::default();
+    append(&diff(isolated(), false, &[], &[])?, &mut batch)?;
+    ensure!(
+        batch.files.len() == names.len()
+            && batch
+                .files
+                .iter()
+                .zip(names)
+                .all(|(f, name)| f.kind == 'A' && f.path == *name),
+        "Unexpected untracked diff"
+    );
+    Ok(batch)
 }
 
 pub fn collect(opt: &Options) -> Result<Snapshot> {
     let root = PathBuf::from(query(&opt.repo, &["rev-parse", "--show-toplevel"])?);
     let mut out = Snapshot {
+        root: root.clone(),
         project: root
             .file_name()
             .unwrap_or_default()
@@ -337,7 +415,7 @@ pub fn collect(opt: &Options) -> Result<Snapshot> {
         ..Default::default()
     };
     let revs = comparison(&root, opt, &mut out)?;
-    append(&diff(&root, false, &revs, &opt.paths)?, &mut out)?;
+    append(&diff(git(&root), false, &revs, &opt.paths)?, &mut out)?;
     if opt.untracked {
         let paths = checked(
             git(&root)
@@ -346,6 +424,7 @@ pub fn collect(opt: &Options) -> Result<Snapshot> {
                 .output()?,
         )?;
         let mut paths = paths.as_slice();
+        let mut names = Vec::new();
         while !paths.is_empty() {
             let path = field(&mut paths)?.to_owned();
             // An untracked nested repository is not a regular file.
@@ -354,13 +433,35 @@ pub fn collect(opt: &Options) -> Result<Snapshot> {
             }
             let ty = root.join(&path).symlink_metadata()?.file_type();
             if ty.is_file() || ty.is_symlink() {
-                append(&diff(&root, true, &[], &[path])?, &mut out)?;
+                names.push(path);
+            }
+        }
+        if names.len() >= 5
+            && let Ok(batch) = untracked_batch(&root, &names)
+        {
+            out.files.extend(batch.files);
+            out.patch.extend(batch.patch);
+        } else {
+            for path in names {
+                append(&diff(git(&root), true, &[], &[path])?, &mut out)?;
             }
         }
     }
     load_blobs(&root, &mut out.files, !opt.staged && out.head.is_empty())?;
     out.files.sort_by(|a, b| a.path.cmp(&b.path));
     Ok(out)
+}
+
+// For --unstaged there is no commit ID for the left side. Fingerprint the
+// selected entries without writing a tree or refreshing the user's index.
+pub fn index_key(root: &Path, paths: &[String]) -> Result<String> {
+    let entries = checked(
+        git(root)
+            .args(["ls-files", "--stage", "-z", "--"])
+            .args(paths)
+            .output()?,
+    )?;
+    Ok(blake3::hash(&entries).to_hex().to_string())
 }
 
 // Look up just the candidate paths supplied by the import resolver. The index
@@ -458,6 +559,110 @@ mod tests {
             repo: root.into(),
             ..Default::default()
         }
+    }
+
+    #[test]
+    fn batched_untracked_files_match_individual_diffs_and_leave_git_alone() -> Result<()> {
+        let dir = repo();
+        let root = dir.path();
+        std::fs::write(root.join(".gitignore"), "ignored\n")?;
+        std::fs::write(root.join("tracked"), "tracked\n")?;
+        checked(git(root).args(["add", "."]).output()?)?;
+        checked(
+            git(root)
+                .args(["config", "core.fileMode", "false"])
+                .output()?,
+        )?;
+        std::fs::write(root.join("tracked"), "changed\n")?;
+        std::fs::write(root.join("ignored"), "hidden")?;
+        std::fs::create_dir(root.join("src"))?;
+        let mut names: Vec<String> = vec![
+            "-dash",
+            "a b",
+            "binary",
+            "empty",
+            "src/[x].rs",
+            "src/x.rs",
+            "тест.rs",
+        ]
+        .into_iter()
+        .map(String::from)
+        .collect();
+        #[cfg(unix)]
+        names.extend(["line\nbreak".into(), ":(exclude)not-a-pattern".into()]);
+        for path in &names {
+            std::fs::write(
+                root.join(path),
+                match path.as_str() {
+                    "binary" => "x\0y",
+                    "empty" => "",
+                    _ => "no final newline",
+                },
+            )?;
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::{PermissionsExt, symlink};
+            std::fs::set_permissions(root.join("-dash"), std::fs::Permissions::from_mode(0o755))?;
+            symlink("tracked", root.join("link"))?;
+            names.push("link".into());
+        }
+        names.sort();
+        let index = std::fs::read(root.join(".git/index"))?;
+        let objects = query(root, &["count-objects", "-v"])?;
+        let batch = untracked_batch(root, &names)?;
+        let mut separate = Snapshot::default();
+        for path in &names {
+            append(
+                &diff(git(root), true, &[], std::slice::from_ref(path))?,
+                &mut separate,
+            )?;
+        }
+        assert_eq!(batch.patch, separate.patch);
+        assert!(batch.files == separate.files);
+        let opt = Options {
+            unstaged: true,
+            untracked: true,
+            ..opts(root)
+        };
+        let collected = collect(&opt)?;
+        assert_eq!(collected.files.len(), names.len() + 1);
+        assert!(
+            collected
+                .files
+                .iter()
+                .any(|f| f.kind == 'M' && f.path == "tracked")
+        );
+        assert!(collected.patch.ends_with(&batch.patch));
+        assert_eq!(index, std::fs::read(root.join(".git/index"))?);
+        assert_eq!(objects, query(root, &["count-objects", "-v"])?);
+        Ok(())
+    }
+
+    #[test]
+    fn streaming_blobs_checks_framing_and_preserves_empty_lines() -> Result<()> {
+        let mut files = [
+            File {
+                blob: "a".into(),
+                ..File::default()
+            },
+            File {
+                blob: "b".into(),
+                ..File::default()
+            },
+        ];
+        let data = b"a blob 4\nx\n\ny\nb blob 0\n\n";
+        read_blobs(
+            BufReader::with_capacity(2, &data[..]),
+            &mut files,
+            vec![(0, 0), (1, 0)],
+        )?;
+        assert_eq!(files[0].before, ["x", "", "y"]);
+        assert!(files[1].before.is_empty());
+        for invalid in ["b blob 0\n\n", "a missing\n", "a blob 1\nx", "a blob 1\nx!"] {
+            assert!(read_blobs(invalid.as_bytes(), &mut files, vec![(0, 0)]).is_err());
+        }
+        Ok(())
     }
 
     #[test]

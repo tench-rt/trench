@@ -2,7 +2,20 @@ const $ = id => document.getElementById(id);
 const escapeHtml = value => String(value).replaceAll('&', '&amp;').replaceAll('<', '&lt;')
   .replaceAll('>', '&gt;').replaceAll('"', '&quot;').replaceAll("'", '&#39;');
 const snapshot = JSON.parse($('snapshot').textContent);
-const {files, project} = snapshot;
+$('snapshot').remove();
+const resume = JSON.parse($('resume').textContent);
+$('resume').remove();
+const {project} = snapshot;
+const offline = !document.body.dataset.live;
+let files = snapshot.files, sinceReview = false, ignoreSpace = false, hideViewed = false;
+const viewed = new Set(resume.progress?.viewed || []);
+const progressKey = 'trench:viewed:' + JSON.stringify([project,snapshot.base,snapshot.left,snapshot.right]);
+if (offline && !resume.disabled) {
+  try {
+    const saved = new Set(JSON.parse(localStorage.getItem(progressKey)));
+    for (const f of files) if (saved.has(f.id)) viewed.add(f.id);
+  } catch {}
+}
 const base = snapshot.base.slice(0,8), head = snapshot.head.slice(0,8);
 const tree = $('tree'), tabs = $('tabs'), view = $('view'), doc = $('doc');
 const main = document.querySelector('main');
@@ -23,7 +36,8 @@ const icons = {
   split: 'M3 4h18v16H3zM12 4v16', unified: 'M3 4h18v16H3zM3 12h18',
   keys: 'M2 5h20v14H2zM5 9h1m3 0h1m3 0h1m3 0h1M5 12h1m3 0h1m3 0h1m3 0h1M9 15h6',
   definition: 'M8 5H3v14h5M16 5h5v14h-5M7 12h10m-4-4 4 4-4 4',
-  check: 'M3 12l6 6 12-12'
+  space: 'M4 8v7h16V8 M8 5h8 M12 5v6',
+  check: 'M3 12l6 6 12-12', unchecked: 'M4 4h16v16H4z'
 };
 function icon(key, cls = '') {
   return `<svg class="${cls}" viewBox="0 0 24 24" aria-hidden="true"><path d="${icons[key]}"/></svg>`;
@@ -36,6 +50,16 @@ const messages = {
   ...previewMessages, ...definitionMessages,
   changes: ['Changes', 'Изменения'], all: ['All', 'Все'], files: ['Files', 'Файлов'],
   panel: ['File tree', 'Дерево файлов'], search: ['Search files and code', 'Поиск по файлам и коду'],
+  remaining: ['Hide viewed files','Скрыть просмотренные'],
+  viewed: ['Mark file as viewed','Отметить как просмотренный'], unview: ['Mark as unviewed','Снять отметку'],
+  allViewed: ['All files viewed','Все файлы просмотрены'],
+  fullDiff: ['Full diff','Весь diff'], since: ['Since review','После ревью'],
+  previous: ['Last review','Прошлое ревью'], noNew: ['No changes since last review','После ревью изменений нет'],
+  ignore: ['Ignore whitespace','Игнорировать пробелы'], both: ['Both sides','Обе стороны'],
+  fileSearch: ['Find in file','Найти в файле'], side: ['Search side','Сторона поиска'],
+  prevHit: ['Previous match','Предыдущее совпадение'], nextHit: ['Next match','Следующее совпадение'],
+  matchingLines: ['matching lines','строк найдено'], noLines: ['No matching lines','В коде совпадений нет'],
+  metadata: ['File metadata changed','Изменены свойства файла'],
   clear: ['Clear search', 'Очистить поиск'], noHits: ['No matches', 'Совпадений нет'],
   collapse: ['Collapse all folders', 'Свернуть все папки'], expand: ['Expand all folders', 'Развернуть все папки'],
   expandBranch: ['Expand this subtree', 'Развернуть всю ветку'],
@@ -50,7 +74,7 @@ const messages = {
   unified: ['Unified', 'Вместе'], split: ['Side by side', 'Рядом'],
   wrap: ['Wrap long lines', 'Переносить строки'], fold: ['Fold unchanged lines', 'Свернуть неизменённые строки'],
   keys: ['Keyboard shortcuts', 'Горячие клавиши'], close: ['Close', 'Закрыть'],
-  download: ['Download Git patch', 'Скачать патч Git'], copy: ['Copy path', 'Скопировать путь'],
+  download: ['Download full Git patch', 'Скачать полный патч Git'], copy: ['Copy path', 'Скопировать путь'],
   copied: ['Path copied', 'Путь скопирован'], smaller: ['Decrease font size', 'Уменьшить шрифт'],
   bigger: ['Increase font size', 'Увеличить шрифт'], hint: ['Shift + F7  /  F7  ·  Navigate changes', 'Shift + F7  /  F7  ·  По изменениям'],
   lines: ['lines', 'стр.'], show: ['Show lines', 'Показать строки'],
@@ -63,7 +87,8 @@ const messages = {
 };
 const bindings = {definition:'', returnToUse:'Ctrl + Alt + ←',
   next:'F7', prev:'Shift + F7', forward:'Alt + →', back:'Alt + ←', panel:'Alt + 1',
-  search:'Ctrl + Shift + F', clear:'Esc', help:'?'};
+  search:'Ctrl/⌘ + Shift + F', fileSearch:'Ctrl/⌘ + F', nextHit:'Enter / F3', prevHit:'Shift + Enter / Shift + F3',
+  viewed:'V', clear:'Esc', help:'?'};
 let locale = navigator.language.toLowerCase().startsWith('ru') ? 1 : 0;
 const t = key => Object.hasOwn(messages, key) ? messages[key][locale] : key;
 const revision = (name, sha) => escapeHtml(sha && name !== 'Empty tree' ? name : t(name));
@@ -87,18 +112,27 @@ function translate() {
   $('locale').innerHTML = ['EN', 'RU'].map((lang, i) =>
     '<span class="' + (locale === i ? 'selected' : '') + '">' + lang + '</span>').join('');
   annotate($('locale'), locale ? 'English' : 'Русский');
+  $('findText').placeholder = t('fileSearch');
+  $('findText').setAttribute('aria-label',t('fileSearch'));
+  $('findSide').setAttribute('aria-label',t('side'));
   $('q').placeholder = t('search');
   $('q').setAttribute('aria-label', t('search'));
   $('project').textContent = $('project').title = project;
-  $('refs').innerHTML = icon('branch') + '<span>' + baseLabel() + '</span>'
-    + icon('forward') + '<span>' + revision(snapshot.right,head) + '</span>';
   $('branch').innerHTML = icon('branch') + revision(snapshot.right,head);
   $('bindings').innerHTML = Object.entries(bindings).map(([k, v]) =>
     `<div>${t(k)}<kbd>${v}</kbd></div>`).join('');
-  $('total').textContent = t('files') + ' ' + files.length;
+  comparisonLabels();
+  reviewUI?.translate?.();
 }
 
-for (const [index, file] of files.entries()) {
+function comparisonLabels() {
+  $('refs').innerHTML = icon('branch') + '<span>' + (sinceReview ? t('previous') : baseLabel()) + '</span>'
+    + icon('forward') + '<span>' + revision(snapshot.right,head) + '</span>';
+  $('total').textContent = t('files') + ' ' + files.length;
+  $('numbers').innerHTML = stats(files.reduce((n,f)=>n+f.add,0),files.reduce((n,f)=>n+f.del,0));
+}
+
+function prepareFile(file, index) {
   file.index = index;
   file.type = fileType(file.path);
   setupPreview(file);
@@ -106,7 +140,7 @@ for (const [index, file] of files.entries()) {
   file.add = file.del = 0;
   file.after = [];
   file.changes = [];
-  file.expanded = new Set();
+  file.expanded = [];
   file.scroll = file.left = file.change = 0;
   let old = 0;
   for (const [at, removed, added] of file.edits) {
@@ -121,22 +155,31 @@ for (const [index, file] of files.entries()) {
   delete file.edits;
 }
 
+files.forEach(prepareFile);
+
 const sourceFile = f => !f.note && f.changes.length &&
   !['Config', 'TOML', 'Lockfile', 'Git', 'Markdown', 'Text', 'JSON', 'YAML'].includes(f.type.name);
-let active = files.find(f => f.kind === 'M' && (sourceFile(f) || f.media))
+function firstFile() {
+  return files.find(f => f.kind === 'M' && (sourceFile(f) || f.media))
   || files.find(f => f.kind === 'M' && f.changes.length)
   || files.find(sourceFile) || files.find(f => !f.note && f.changes.length) || files[0];
+}
+let active = firstFile();
 let opened = [], visible = [], filter = 'all';
 let split = !small(), wrap = true, fold = true, font = innerWidth <= 1080 ? 13 : 14;
 const closed = new Set();
 const directories = new Set();
-for (const file of files) {
-  let path = file.path;
-  while (path.includes('/')) {
-    path = path.slice(0, path.lastIndexOf('/'));
-    directories.add(path);
+function listDirectories() {
+  directories.clear();
+  for (const file of files) {
+    let path = file.path;
+    while (path.includes('/')) {
+      path = path.slice(0, path.lastIndexOf('/'));
+      directories.add(path);
+    }
   }
 }
+listDirectories();
 
 function setBranch(dir, collapse) {
   for (const path of directories) {
@@ -149,10 +192,13 @@ function setBranch(dir, collapse) {
 
 function leaf(f, depth) {
   const signs = [f.add ? '+' + f.add : '', f.del ? '−' + f.del : ''].filter(Boolean).join(' ');
-  return `<button class="file kind-${f.kind} ${f === active ? 'selected' : ''}"
+  const checked = viewed.has(f.id);
+  const title = t(checked ? 'unview' : 'viewed');
+  return `<div class="file-row"><button class="file kind-${f.kind} ${f === active ? 'selected' : ''}"
     style="padding-left:${depth * 13 + 19}px" data-file="${f.index}"
     title="${escapeHtml(t(f.kind) + ' · ' + (f.from ? f.from + ' → ' : '') + f.path)}">
-    ${fileIcon(f.type)}<span class="name">${escapeHtml(f.name)}</span><span class="stats">${signs || f.kind}</span></button>`;
+    ${fileIcon(f.type)}<span class="name">${escapeHtml(f.name)}</span><span class="stats">${signs || f.kind}</span></button>
+    <button class="tick" data-viewed="${f.index}" aria-pressed="${checked}" aria-label="${title}" title="${title}">${icon(checked ? 'check' : 'unchecked')}</button></div>`;
 }
 
 function folders(list) {
@@ -170,12 +216,21 @@ function folders(list) {
   return root;
 }
 
-function walk(dir, folded, depth = 0, parent = '') {
+function walk(dir, folded, rows, depth = 0, parent = '') {
   const entries = [...dir].sort(([a,x],[b,y]) =>
     Number(y instanceof Map) - Number(x instanceof Map) || a.localeCompare(b));
-  let html = '';
   for (let [name, node] of entries) {
-    if (!(node instanceof Map)) { html += leaf(node,depth); continue; }
+    if (!(node instanceof Map)) {
+      visible.push(node);
+      if (!rows) continue;
+      treePositions.set(node,rows.length);
+      rows.push({file:node,depth});
+      continue;
+    }
+    if (!rows) {
+      walk(node,folded,null);
+      continue;
+    }
     while (node.size === 1) {
       const [key, child] = node.entries().next().value;
       if (!(child instanceof Map)) break;
@@ -184,7 +239,7 @@ function walk(dir, folded, depth = 0, parent = '') {
     }
     const full = parent + name, shut = closed.has(full);
     const nested = [...node.values()].some(entry => entry instanceof Map);
-    html += `<div class="branch"><button class="dir" data-dir="${escapeHtml(full)}" style="padding-left:${depth * 13 + 2}px"
+    let html = `<div class="branch"><button class="dir" data-dir="${escapeHtml(full)}" style="padding-left:${depth * 13 + 2}px"
       aria-expanded="${!shut}">${icon(shut ? 'right' : 'open','arrow')}${icon('folder','folder')}${escapeHtml(name)}</button>`;
     if (nested) {
       const action = folded.has(full) ? 'expand' : 'collapse';
@@ -192,26 +247,61 @@ function walk(dir, folded, depth = 0, parent = '') {
       html += `<button class="subtree" data-${action}-dir="${escapeHtml(full)}"
         title="${label}" aria-label="${label}">${icon(action)}</button>`;
     }
-    html += '</div>';
-    if (!shut) html += walk(node,folded,depth + 1,full + '/');
+    rows.push(html+'</div>');
+    walk(node,folded,shut ? null : rows,depth + 1,full + '/');
   }
-  return html;
 }
 
-function searchRows(f, query) {
-  const results = [];
-  function match(str, line, side) {
-    const pos = str.toLowerCase().indexOf(query);
-    if (pos < 0) return;
-    const part = (from, to) => escapeHtml(str.slice(from, to));
-    results.push(`<button class="result" data-file="${f.index}" data-${side}="${line}" title="${escapeHtml(str)}">
-      <small>${side === 'old' ? '−' : ''}${line}</small>${part(Math.max(0,pos-10),pos)}<b>${part(pos,pos+query.length)}</b>${part(pos+query.length,pos+72)}</button>`);
+function paintProgress() {
+  const count = files.reduce((total,f)=>total+Number(viewed.has(f.id)),0);
+  $('progressCount').textContent = count + '/' + files.length;
+  pressed('progress',hideViewed);
+  const button = $('fileViewed');
+  button.hidden = !active || active.kind==='context';
+  if (!button.hidden) {
+    const checked = viewed.has(active.id);
+    pressed('fileViewed',checked);
+    button.innerHTML = icon(checked ? 'check' : 'unchecked');
+    annotate(button,t(checked ? 'unview' : 'viewed')+' (V)');
   }
-  for (let j = 0; j < f.after.length && results.length < 20; j++) match(f.after[j],j+1,'new');
-  for (const [at, removed] of f.changes) {
-    for (let j = at; j < at + removed && results.length < 20; j++) match(f.before[j],j+1,'old');
+}
+
+function toggleViewed(f) {
+  if (!f || f.kind==='context') return;
+  const checked = !viewed.has(f.id);
+  if (checked) viewed.add(f.id);
+  else viewed.delete(f.id);
+  if (document.body.dataset.live) reviewUI?.persist();
+  else if (offline && !resume.disabled) {
+    try { localStorage.setItem(progressKey,JSON.stringify([...viewed])); } catch {}
   }
-  return results.join('');
+  if (hideViewed) {
+    const pos = visible.indexOf(f);
+    drawTree();
+    if (f===active && checked && visible.length) choose(visible[Math.max(0,pos)%visible.length]);
+  } else {
+    const button = tree.querySelector('[data-viewed="'+f.index+'"]');
+    if (button) {
+      button.setAttribute('aria-pressed',String(checked));
+      button.innerHTML = icon(checked ? 'check' : 'unchecked');
+      annotate(button,t(checked ? 'unview' : 'viewed'));
+    }
+    paintProgress();
+  }
+}
+
+function selectLeaf() {
+  if (!$('q').value.trim()) {
+    if (!treePositions.has(active) && visible.includes(active)) {
+      for (const dir of closed) if (active.path.startsWith(dir+'/')) closed.delete(dir);
+      drawTree();
+    }
+    revealTreeRow(treePositions.get(active));
+  }
+  tree.querySelector('.file.selected')?.classList.remove('selected');
+  const current = tree.querySelector('.file[data-file="'+active.index+'"]');
+  current?.classList.add('selected');
+  paintProgress();
 }
 
 function drawTree() {
@@ -223,7 +313,9 @@ function drawTree() {
     const tag = k === 'all' ? t(k) : `<span class="tag kind-${k}">${k}</span>`;
     return `<button data-filter="${k}" aria-pressed="${filter === k}" title="${t(k)}">${tag} ${count}</button>`;
   }).join('');
-  visible = files.filter(f => filter === 'all' || f.kind === filter);
+  const eligible = files.filter(f => (filter === 'all' || f.kind === filter) && !(hideViewed && viewed.has(f.id)));
+  treePositions.clear();
+  visible = searchTree(eligible,query);
   if (!query) {
     const folded = new Set();
     for (let path of closed) {
@@ -232,17 +324,14 @@ function drawTree() {
         path = path.slice(0,Math.max(0,path.lastIndexOf('/')));
       }
     }
-    tree.innerHTML = walk(folders(visible),folded);
-  } else {
-    let html = '';
-    visible = visible.filter(f => {
-      const rows = searchRows(f,query);
-      if (!rows && ![f.path,f.from].some(p => p?.toLowerCase().includes(query))) return false;
-      html += leaf(f,0) + rows;
-      return true;
-    });
-    tree.innerHTML = html || `<div class="message">${t('noHits')}</div>`;
+    const rows = [];
+    // F7 and file navigation follow the tree's directory-first order,
+    // including files in collapsed folders but excluding filtered files.
+    visible = [];
+    walk(folders(eligible),folded,rows);
+    showList(rows, row => row.file ? leaf(row.file,row.depth) : row, hideViewed ? 'allViewed' : 'noHits');
   }
+  paintProgress();
   $('count').textContent = visible.length;
 }
 
@@ -264,10 +353,18 @@ const keywords = new Set(('as async await break case catch class const continue 
 const tokens = /\/\/.*|--.*|#.*|\/\*.*|<!--.*|"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'|`[^`]*`|\b(?:0x[0-9A-Fa-f_]+|\d[\d_]*(?:\.\d+)?)\b|[$_\p{ID_Start}][$\p{ID_Continue}]*!?/gu;
 
 function paint(s, type, mask) {
+  let next = 0;
   function part(start, end) {
-    if (!mask || end <= mask[0] || start >= mask[1]) return escapeHtml(s.slice(start,end));
-    const a = Math.max(start,mask[0]), b = Math.min(end,mask[1]);
-    return escapeHtml(s.slice(start,a)) + '<mark>' + escapeHtml(s.slice(a,b)) + '</mark>' + escapeHtml(s.slice(b,end));
+    if (!mask?.length) return escapeHtml(s.slice(start,end));
+    let out = '';
+    while (next < mask.length && mask[next][1] <= start) next++;
+    for (let n=next; n<mask.length && mask[n][0]<end; n++) {
+      const a = Math.max(start,mask[n][0]), b = Math.min(end,mask[n][1]);
+      if (b<=a) continue;
+      out += escapeHtml(s.slice(start,a))+'<mark>'+escapeHtml(s.slice(a,b))+'</mark>';
+      start = b;
+    }
+    return out + escapeHtml(s.slice(start,end));
   }
   if (s.length > 4096 || !type.comments || type.name === 'Text') {
     const text = part(0,s.length);
@@ -298,18 +395,29 @@ function paint(s, type, mask) {
   return html + part(at,s.length);
 }
 
-// Use code points to avoid splitting a surrogate pair at a highlight boundary.
-function difference(a, b) {
-  const x = Array.from(a), y = Array.from(b);
-  let start = 0, end = 0;
-  while (start < x.length && start < y.length && x[start] === y[start]) start++;
-  while (end < Math.min(x.length,y.length) - start && x[x.length-1-end] === y[y.length-1-end]) end++;
-  const left = x.slice(0,start).join('').length;
-  const right = end ? x.slice(-end).join('').length : 0;
-  return [[left,a.length-right],[left,b.length-right]];
+function applyTextStyle() {
+  const anchor = viewport?.anchor();
+  $('size').textContent = font + ' px';
+  pressed('wrap',wrap);
+  doc.classList.toggle('nowrap',!wrap);
+  doc.style.setProperty('--font',font + 'px');
+  if (!wrap) {
+    if (active.longest == null) {
+      let longest = 0;
+      for (const lines of [active.before,active.after]) {
+        for (const text of lines) longest = Math.max(longest,text.replaceAll('\t','    ').length);
+      }
+      active.longest = longest;
+    }
+    const columns = $('versions').classList.contains('grid') ? 2 : 1;
+    doc.style.setProperty('--natural', ((active.longest+16)*columns*font*.625+20)+'px');
+  }
+  viewport?.resize(anchor);
 }
 
 function render(target) {
+  stopWindow();
+  CSS.highlights?.delete('match');
   const f = active, a = f.before, b = f.after;
   const context = f.kind === 'context', largeSource = context && a.length > 500;
   const preview = f.preview && !f.source;
@@ -321,15 +429,21 @@ function render(target) {
   $('split').disabled = !!f.note || ['A','D','context'].includes(f.kind);
   $('definition').hidden = !!(preview || f.note);
   $('fold').disabled = (context && !largeSource) || !!f.note || !a.length || !b.length;
-  $('prev').disabled = $('next').disabled = !f.changes.length;
-  $('stats').innerHTML = f.note || context ? '' : stats(f.add,f.del);
+  $('fileSearch').hidden = !!(preview || f.note);
+  $('ignore').hidden = !!(preview || context || f.note);
+  pressed('ignore',ignoreSpace);
+  if (preview || f.note) closeFind();
+  const plan = displayPlan(f);
+  f.change = Math.min(f.change, Math.max(plan.count-1,0));
+  $('prev').disabled = $('next').disabled = !plan.count && visible.length<2;
+  $('stats').innerHTML = f.note || context ? '' : stats(plan.add,plan.del);
   $('size').textContent = font + ' px';
   $('language').textContent = f.note ? t(f.note) : f.type.name;
   $('path').title = f.path;
   const parts = f.path.split('/').map(escapeHtml);
   parts[parts.length-1] = '<b>' + parts.at(-1) + '</b>';
   $('path').innerHTML = '<span>' + (f.from ? escapeHtml(f.from) + ' → ' : '') + parts.join('<em>›</em>') + '</span>';
-  const old = icon('branch') + '<span>' + baseLabel() + '</span><small>' + base + '</small>';
+  const old = icon('branch') + '<span>' + (sinceReview ? t('previous') : baseLabel()) + '</span><small>' + (sinceReview ? '' : base) + '</small>';
   const next = icon('branch') + '<span>' + revision(snapshot.right,head) + '</span><small>' + head + '</small>';
   const badge = `<span class="badge kind-${f.kind}">${t(f.kind)}</span>`;
   $('versions').className = two ? 'grid' : '';
@@ -341,77 +455,47 @@ function render(target) {
   if (renderPreview(f)) return;
   $('textControls').hidden = context;
   countLabel();
-  doc.classList.toggle('nowrap',!wrap);
-  doc.style.setProperty('--font',font + 'px');
+  applyTextStyle();
   doc.style.setProperty('--gutter',(Math.max(3, String(Math.max(a.length,b.length)).length) * .63 + 1.8) + 'em');
   if (f.note || (!a.length && !b.length)) {
     doc.innerHTML = `<div class="note"><strong>${t(f.note || 'empty')}</strong>${escapeHtml(f.name)}</div>`;
     return;
   }
-  const lines = [];
-  let i = 0, j = 0, longest = 0;
-  const number = (n, side) => n && !context && reviewUI && document.body.dataset.live === 'wait'
+  reviewUI?.revealNotes?.(f);
+  const {rows,hit} = layoutRows(f,two,context,target);
+  const number = (n, side) => n && !context && document.body.dataset.live === 'wait'
+      && (!sinceReview || (side==='new' && f.original != null))
     ? reviewUI.gutter(n,side) : `<span class="ln">${n ?? ''}</span>`;
   function cell(gutter, text, cls, mask) {
-    if (!wrap) longest = Math.max(longest,text.replaceAll('\t','    ').length);
     return `<div class="cell ${cls}">${gutter}<code>${paint(text,f.type,mask)}</code></div>`;
   }
-  function line(x, y, h = -1, masks = []) {
+  function html(row,index) {
+    if (row.start !== undefined) {
+      const label = !context && !plan.count ? t('same') + ' · ' : '';
+      return `<button class="fold" data-expand="${row.start}" data-end="${row.end}">${icon('expand')}${label}${t('show')} ${row.number}–${row.number+row.end-row.start-1}</button>`;
+    }
+    const {x,y,h,pair} = row;
     const removed = y === null, added = x === null;
-    const cls = added ? 'add' : removed ? 'remove' : h >= 0 ? 'changed' : '';
+    const cls = h < 0 ? '' : added ? 'add' : removed ? 'remove' : 'changed';
     const from = added ? null : x+1, to = removed ? null : y+1;
-    const attrs = (h >= 0 ? ' data-change="' + h + '"' : '') + (from ? ' data-old="' + from + '"' : '') + (to ? ' data-new="' + to + '"' : '');
+    const attrs = ' data-row="'+index+'"' + (h >= 0 ? ' data-change="' + h + '"' : '') +
+      (from ? ' data-old="' + from + '"' : '') + (to ? ' data-new="' + to + '"' : '');
+    const masks = h>=0 && ((!added && !removed) || pair!=null) ? difference(a[x ?? pair],b[y ?? pair]) : [];
     if (two) {
-      const divider = added ? 'ins' : removed ? 'rem' : h >= 0 ? 'mod' : '';
-      lines.push(`<div class="row grid"${attrs}>`,
-        cell(number(from,'old'),added ? '' : a[x],added ? 'empty' : cls,masks[0]),
-        `<div class="divider ${divider}"></div>`,
-        cell(number(to,'new'),removed ? '' : b[y],removed ? 'empty' : cls,masks[1]),'</div>');
-    } else {
-      const gutter = f.kind === 'A' || context ? number(to,'new') : f.kind === 'D' ? number(from,'old') : number(from,'old') + number(to,'new');
-      lines.push(`<div class="row"${attrs}>`,cell(gutter,removed ? a[x] : b[y],cls,masks[removed ? 0 : 1]),'</div>');
+      const divider = h<0 ? '' : added ? 'ins' : removed ? 'rem' : 'mod';
+      return `<div class="row grid"${attrs}>` +
+        cell(number(from,'old'),added ? '' : a[x],added ? 'empty' : cls,masks[0]) +
+        `<div class="divider ${divider}"></div>` +
+        cell(number(to,'new'),removed ? '' : b[y],removed ? 'empty' : cls,masks[1]) + '</div>';
     }
+    const gutter = f.kind === 'A' || context ? number(to,'new') : f.kind === 'D' ? number(from,'old') : number(from,'old') + number(to,'new');
+    return `<div class="row"${attrs}>`+cell(gutter,removed ? a[x] : b[y],cls,masks[removed ? 0 : 1])+'</div>';
   }
-  function same(end) {
-    const up = i && !context ? 4 : 0, down = end === a.length || context ? 0 : 4;
-    const count = end-i-up-down;
-    if (target) {
-      const start = target.old ? i : j;
-      if (target.line > start + up && target.line <= start + up + count) f.expanded.add(end);
-    }
-    if (fold && (!context || largeSource) && count > 1 && !f.expanded.has(end)) {
-      for (let n = 0; n < up; n++) line(i++,j++);
-      const label = !context && !f.changes.length ? t('same') + ' · ' : '';
-      lines.push(`<button class="fold" data-expand="${end}">${icon('expand')}${label}${t('show')} ${j+1}–${j+count}</button>`);
-      j += count;
-      i += count;
-    }
-    while (i < end) line(i++,j++);
-  }
-  f.changes.forEach(([start,removed,offset,added], h) => {
-    same(start);
-    const masks = Array.from({length:Math.min(removed,added)},(_,n) => difference(a[start+n],b[offset+n]));
-    if (two) {
-      for (let n = 0; n < Math.max(removed,added); n++) line(n < removed ? i+n : null,n < added ? j+n : null,h,masks[n]);
-    } else {
-      for (let n = 0; n < removed; n++) line(i+n,null,h,masks[n]);
-      for (let n = 0; n < added; n++) line(null,j+n,h,masks[n]);
-    }
-    i += removed;
-    j += added;
-  });
-  if (largeSource) {
-    while (i + 200 < a.length) same(i+200);
-  }
-  same(a.length);
-  doc.style.setProperty('--natural', ((longest+16)*(two ? 2 : 1)*font*.625 + 20) + 'px');
-  doc.innerHTML = lines.join('');
-  reviewUI?.draw();
+  showRows(rows,html,hit);
 }
 
-
 function countLabel() {
-  const count = active.changes.length;
+  const count = displayPlan(active).count;
   $('counter').textContent = (count ? active.change + 1 : 0) + ' / ' + count;
 }
 
@@ -423,41 +507,67 @@ function focusRow(row, cls) {
 }
 
 function jump(delta) {
-  if (view.hidden || !active.changes.length) return;
-  const n = active.changes.length;
-  active.change = (active.change + delta + n) % n;
+  if (!active) return;
+  const n = displayPlan(active).count;
+  let index = active.change+delta;
+  if (delta && (index<0 || index>=n || view.hidden || !visible.includes(active))) {
+    const start = visible.indexOf(active);
+    for (let i=1; i<=visible.length; i++) {
+      const at = (start<0 ? (delta>0 ? -1 : 0) : start)+delta*i;
+      const file = visible[(at+visible.length)%visible.length];
+      const count = displayPlan(file).count;
+      if (!count || file.note) continue;
+      index = delta>0 ? 0 : count-1;
+      if (file !== active || view.hidden) {
+        file.source = true;
+        choose(file);
+      }
+      break;
+    }
+  }
+  if (index<0 || index>=displayPlan(active).count || view.hidden) return;
+  active.change = index;
   countLabel();
-  focusRow(doc.querySelector('[data-change="' + active.change + '"]'),'focus');
+  viewport?.show(active.stops[index]);
+  focusRow(doc.querySelector('[data-change="' + index + '"]'),'focus');
 }
 
 function setPanel(show) {
   main.classList.toggle('collapsed',!show);
   pressed('panel',show);
+  if (show) revealTreeRow(treePositions.get(active));
 }
 
 function choose(file, target) {
   if (!file) return;
-  if (!view.hidden) {
-    active.scroll = view.scrollTop;
-    active.left = view.scrollLeft;
+  const previous = active;
+  if (previous && !view.hidden) {
+    previous.scroll = view.scrollTop;
+    previous.left = view.scrollLeft;
   }
   if (target) file.source = true;
   active = file;
   if (!opened.includes(file)) opened.push(file);
-  drawTree();
-  drawTabs();
-  if (!$('q').value) tree.querySelector('.selected')?.scrollIntoView({block:'nearest'});
-  render(target);
-  view.scrollTop = file.scroll;
-  view.scrollLeft = file.left;
-  if (target) {
-    const row = doc.querySelector('[data-' + (target.old ? 'old' : 'new') + '="' + target.line + '"]');
+  if (file !== previous || !tabs.childElementCount) {
+    selectLeaf();
+    drawTabs();
+  }
+  const selector = target && '[data-' + (target.old ? 'old' : 'new') + '="' + target.line + '"]';
+  // Navigating to an already visible match shouldn't rebuild the file.
+  if (!target || previous!==file || view.hidden || !doc.querySelector(selector)) render(target);
+  if (!target) {
+    view.scrollTop = file.scroll;
+    view.scrollLeft = file.left;
+  } else {
+    const row = doc.querySelector(selector);
     focusRow(row,'hit');
+    highlightHit(row,target);
     if (row?.dataset.change !== undefined) {
       file.change = Number(row.dataset.change);
       countLabel();
     }
   }
+  if (previous!==file && !$('findBar').hidden) findMatches(false);
   if (small()) setPanel(false);
 }
 
@@ -582,7 +692,14 @@ function bindViewer() {
   $('panel').onclick = () => setPanel(main.classList.contains('collapsed'));
   $('search').onclick = find;
   $('clear').onclick = clear;
+  bindSearch();
   $('q').oninput = drawTree;
+  $('fileViewed').onclick = () => toggleViewed(active);
+  $('progress').onclick = () => {
+    hideViewed = !hideViewed;
+    drawTree();
+    if (visible.length && !visible.includes(active)) choose(visible[0]);
+  };
   $('collapse').onclick = () => { setBranch('',true); clear(); };
   $('expand').onclick = () => { closed.clear(); clear(); };
   $('filters').onclick = event => {
@@ -595,6 +712,8 @@ function bindViewer() {
   tree.onclick = event => {
     const button = event.target.closest('button');
     if (!button) return;
+    if (button.dataset.viewed !== undefined) return toggleViewed(files[button.dataset.viewed]);
+    if (button.dataset.hit !== undefined) return selectResult(Number(button.dataset.hit));
     const {dir,file,old:from,new:to,expandDir,collapseDir} = button.dataset;
     if (expandDir || collapseDir) {
       setBranch(expandDir || collapseDir,!!collapseDir);
@@ -636,12 +755,9 @@ function bindViewer() {
   doc.onclick = event => {
     const button = event.target.closest('[data-expand]');
     if (button) {
-      const after = button.nextElementSibling?.dataset.new;
-      const top = button.offsetTop;
-      active.expanded.add(Number(button.dataset.expand));
-      render();
-      const row = after && doc.querySelector('[data-new="' + after + '"]');
-      view.scrollTop = row ? Math.max(top-40,row.offsetTop-view.clientHeight*.65) : top;
+      const index = Number(button.dataset.expand);
+      expose(active,index,Number(button.dataset.end));
+      choose(active,{old:true,line:index+1});
       return;
     }
     const row = event.target.closest('[data-change]');
@@ -657,10 +773,11 @@ function bindViewer() {
   $('back').onclick = () => step(-1);
   $('unified').onclick = () => { split = false; render(); jump(0); };
   $('split').onclick = () => { split = true; render(); jump(0); };
-  $('wrap').onclick = () => { wrap = !wrap; render(); };
-  $('fold').onclick = () => { active.expanded.clear(); fold = !fold; render(); jump(0); };
-  $('smaller').onclick = () => { font = Math.max(10,font-1); render(); };
-  $('bigger').onclick = () => { font = Math.min(24,font+1); render(); };
+  $('ignore').onclick = () => { ignoreSpace = !ignoreSpace; render(); jump(0); };
+  $('wrap').onclick = () => { wrap = !wrap; applyTextStyle(); };
+  $('fold').onclick = () => { active.expanded = []; fold = !fold; render(); jump(0); };
+  $('smaller').onclick = () => { font = Math.max(10,font-1); applyTextStyle(); };
+  $('bigger').onclick = () => { font = Math.min(24,font+1); applyTextStyle(); };
   $('copy').onclick = async () => {
     try {
       await navigator.clipboard.writeText(active.path);
@@ -682,16 +799,30 @@ function bindViewer() {
       return;
     }
     const {key, altKey, shiftKey, ctrlKey, metaKey} = event;
-    if (event.target !== $('q') && ctrlKey && altKey && key === 'ArrowLeft') $('returnToUse').click();
+    if ((ctrlKey || metaKey) && !altKey && event.code==='KeyF') {
+      if (shiftKey) find();
+      else if (view.hidden || active.note) return;
+      else openFind();
+    }
+    else if (key==='F3' || (key==='Enter' && event.target===$('findText'))) {
+      if ($('findBar').hidden) openFind();
+      else nextMatch(shiftKey ? -1 : 1);
+    }
+    else if (key==='Escape' && !$('findBar').hidden) $('findClose').click();
+    else if (event.target===$('findText') || event.target===$('findSide')) return;
+    else if (event.target!==$('q') && !ctrlKey && !altKey && !metaKey && event.code==='KeyV') toggleViewed(active);
+    else if (event.target !== $('q') && ctrlKey && altKey && key === 'ArrowLeft') $('returnToUse').click();
     else if (event.target !== $('q') && !view.hidden && !altKey && !shiftKey &&
       (key === 'F12' || ((ctrlKey || metaKey) && event.code === 'KeyB'))) $('definition').click();
     else if (key === 'F7') jump(shiftKey ? -1 : 1);
-    else if ((ctrlKey || metaKey) && shiftKey && event.code === 'KeyF') find();
     else if (altKey && key === '1') $('panel').click();
     else if (altKey && key === 'ArrowRight') step(1);
     else if (altKey && key === 'ArrowLeft') step(-1);
     else if (key === 'Escape') { clear(); view.focus(); if (small()) setPanel(false); }
-    else if (key === 'Enter' && event.target === $('q')) (tree.querySelector('.result') || tree.querySelector('[data-file]'))?.click();
+    else if (key === 'Enter' && event.target === $('q')) {
+      if (results.length) $(shiftKey ? 'resultPrev' : 'resultNext').click();
+      else tree.querySelector('[data-file]')?.click();
+    }
     else if (key === '?' && event.target !== $('q')) $('shortcuts').click();
     else return;
     event.preventDefault();
@@ -717,8 +848,8 @@ const reviewUI = document.body.dataset.live ? initReview() : null;
 translate();
 $('download').disabled = !snapshot.patch;
 if (active) {
-  $('numbers').innerHTML = stats(files.reduce((n,f) => n + f.add,0),files.reduce((n,f) => n + f.del,0));
   bindViewer();
+  drawTree();
   setPanel(!small());
   choose(active);
 } else {

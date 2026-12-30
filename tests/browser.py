@@ -1,10 +1,12 @@
 """Run after cargo build. Requires Chromium and matching ChromeDriver on PATH."""
 
 import json
+import os
 import socket
 import subprocess
 import tempfile
 import time
+import urllib.error
 import urllib.request
 from contextlib import ExitStack, contextmanager
 from pathlib import Path
@@ -22,8 +24,11 @@ class Browser:
         data = json.dumps(payload).encode() if payload is not None else None
         req = urllib.request.Request(self.base + self.session + route, data,
                                      {"Content-Type": "application/json"})
-        with urllib.request.urlopen(req, timeout=15) as result:
-            return json.load(result)["value"]
+        try:
+            with urllib.request.urlopen(req, timeout=15) as result:
+                return json.load(result)["value"]
+        except urllib.error.HTTPError as error:
+            raise RuntimeError(error.read().decode()[:800]) from error
 
     def load(self, url):
         self.request("/url", {"url": url})
@@ -52,6 +57,13 @@ class Browser:
             if time.monotonic() > deadline:
                 raise AssertionError((path, self.js("[active.path, $('definitionHint').textContent]")))
             time.sleep(0.03)
+
+    def until(self, condition, timeout=5):
+        deadline = time.monotonic() + timeout
+        while not self.js(condition):
+            if time.monotonic() > deadline:
+                raise AssertionError((condition, self.request("/log", {"type": "browser"})))
+            time.sleep(0.025)
 
     def mouse(self, element, button="left", modifiers=0, drag=0):
         x, y = self.js("""(() => {
@@ -209,14 +221,18 @@ def offline(b, repo):
 
 
 @contextmanager
-def live(b, repo, code, decision=None, flag="--wait"):
-    with subprocess.Popen([TRENCH, "-C", repo, "-u", "--no-open", flag],
+def live(b, repo, code, decision=None, flag="--wait", extra=()):
+    state = repo.parent / "history"
+    with subprocess.Popen([TRENCH, "-C", repo, "-u", "--no-open", flag, *extra],
+                          env=dict(os.environ, TRENCH_STATE_DIR=str(state)),
                           stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True) as process:
         try:
             url = process.stderr.readline().strip()
             assert url.startswith("http://127.0.0.1:"), url
             b.load(url)
-            yield
+            yield state / "reviews"
+            if code is None:  # Simulate the CLI disappearing before submission.
+                return
             out, err = process.communicate(timeout=6)
             assert process.returncode == code, (out, err)
             assert (json.loads(out) if out else None) == decision, (out, err)
@@ -357,6 +373,234 @@ def review(b, repo):
         (repo / "main.py").write_text("changed")
         b.click("#submitReview")
         b.click("#send")
+    b.until("!document.body.dataset.live")
+    assert b.js("$('outcome').dataset.msg==='stale'")
+    assert all("409" in log["message"] for log in b.request("/log", {"type": "browser"}))
+
+
+def workload(repo):
+    repo.mkdir()
+    def git(*args):
+        subprocess.run(["git", "-C", repo, *args], check=True)
+
+    def content(version):
+        (repo / "a.rs").write_text(
+            "fn demo() {\n    call(" + ("new, keep, right" if version else "old, keep, left") +
+            ");\n    let x = 1;\n    done();\n}\n")
+        (repo / "b.rs").write_text("fn blank() {" + ("   " if version else "") + "}\n")
+        (repo / "c.rs").write_text("".join(
+            f"fn common_{i}() {{ let n = {version}; }}\n" for i in range(1200)))
+        (repo / "d.rs").write_text("".join(
+            f"fn target_{i}() {{ let n = {version if i == 5000 else 0}; }}\n"
+            for i in range(10000)))
+    git("init", "-q")
+    content(0)
+    git("add", ".")
+    git("-c", "user.name=Test", "-c", "user.email=test@example.com", "commit", "-qm", "Initial")
+    content(1)
+
+
+def large_diff(b, repo):
+    report = repo.parent / "large.html"
+    subprocess.run([TRENCH, "-C", repo, "--no-open", "-o", report], check=True)
+    b.load(report.as_uri())
+    assert b.js("[...doc.querySelectorAll('.row .cell:last-child mark')].map(e=>e.textContent)") == ["new", "right"]
+    b.js("window.firstLeaf = tree.querySelector('.file')")
+    b.key("F7")
+    b.expect("b.rs")
+    assert b.js("tree.querySelector('.file')===window.firstLeaf")
+    b.click("#ignore")
+    assert b.js("$('counter').textContent==='0 / 0' && !doc.querySelector('[data-change]')")
+    b.key("F7")
+    b.expect("c.rs")
+    b.key("F7", 8)
+    b.expect("a.rs")
+    b.click("#ignore")
+    b.key("KeyV")
+    assert b.js("$('progressCount').textContent==='1/4'")
+    b.request("/refresh", {})
+    assert b.js("$('fileViewed').ariaPressed==='true'")
+    b.click("#progress")
+    b.expect("b.rs")
+    assert b.js("visible.length === 3 && !tree.querySelector('[data-file=\"0\"]')")
+    b.click("#progress")
+    b.file("c.rs")
+    assert b.js("doc.querySelectorAll('.row').length < 200")
+    b.js("""(() => {
+        view.focus();
+        const range = document.createRange();
+        range.selectNodeContents(doc.querySelector('.row .cell:last-child code'));
+        getSelection().removeAllRanges();
+        getSelection().addRange(range);
+        view.scrollTop = view.scrollHeight;
+    })()""")
+    b.until("!!doc.querySelector('[data-new=\"1200\"]')")
+    assert b.js("""(() => {
+        const last = doc.querySelector('[data-new="1200"] .cell:last-child code');
+        getSelection().extend(last, last.childNodes.length);
+        const data = new DataTransfer();
+        document.dispatchEvent(new ClipboardEvent('copy', {clipboardData:data, cancelable:true}));
+        getSelection().removeAllRanges();
+        return data.getData('text/plain') === active.after.join('\\n');
+    })()""")
+    b.click("#wrap")
+    b.click("#bigger")
+    b.click("#unified")
+    b.js("view.scrollTop=view.scrollHeight")
+    b.until("!!doc.querySelector('[data-new=\"1200\"]')")
+    b.click("#split")
+    b.click("#search")
+    b.write("#q", "common_")
+    assert b.js("results.length===2400 && tree.querySelectorAll('.result').length<200")
+    b.key("Enter", 8)
+    assert b.js("doc.querySelector('.hit').dataset.old==='1200' && resultIndex===2399")
+    assert b.js("tree.querySelector('.picked').dataset.old==='1200'")
+    b.key("Enter")
+    assert b.js("doc.querySelector('.hit').dataset.new==='1' && resultIndex===0")
+    b.click("#clear")
+    b.file("d.rs")
+    b.key("KeyF", CTRL)
+    b.write("#findText", "target_2000")
+    assert b.js("!$('findBar').hidden && doc.querySelector('.hit').dataset.new==='2001'")
+    assert b.js("doc.querySelectorAll('.row').length<220 && active.expanded[0][0]>0")
+    b.write("#findText", "target_5000")
+    assert b.js("$('findCount').textContent==='1 / 2'")
+    b.key("F3")
+    assert b.js("$('findCount').textContent==='2 / 2'")
+    b.js("$('findSide').value='old'")
+    b.js("$('findSide').dispatchEvent(new Event('change'))")
+    assert b.js("$('findCount').textContent==='1 / 1'")
+    b.key("Escape")
+    assert b.js("$('findBar').hidden")
+    b.js("view.scrollTop=0")
+    b.until("!!doc.querySelector('.fold[data-expand=\"0\"]')")
+    b.click(".fold")
+    assert b.js("doc.querySelector('.hit').dataset.old==='1'")
+    b.click("#fold")
+    b.js("view.scrollTop=view.scrollHeight")
+    b.until("!!doc.querySelector('[data-new=\"10000\"]')")
+    assert b.js("doc.querySelectorAll('.row').length<230")
+
+
+def saved_reviews(b, repo):
+    line = dict(path="a.rs", side="new", line=2, end_line=4, text="Range", suggestion="    fix();\n    done();")
+    general = "Publish only after review"
+    with live(b, repo, None) as state:
+        b.file("a.rs")
+        b.click("#fileViewed")
+        b.file("b.rs")
+        b.click("#fileViewed")
+        b.file("a.rs")
+        b.click('.row[data-new="2"] button[data-side=new]')
+        b.mouse("""doc.querySelector('.row[data-new="4"] button[data-side=new]')""", modifiers=8)
+        assert b.js("doc.querySelectorAll('.in-range').length===3")
+        b.write(".line-note textarea", "Range")
+        b.click(".toggle-suggestion")
+        assert b.js("document.querySelector('.suggestion-input').value") == (
+            "    call(new, keep, right);\n    let x = 1;\n    done();")
+        b.write(".suggestion-input", line["suggestion"])
+        b.click(".save-comment")
+        b.click("#submitReview")
+        b.write("#comment", general)
+        deadline = time.monotonic() + 4
+        while not any(json.loads(p.read_bytes())["progress"]["general"] == general
+                      for p in state.glob("*.progress.json")):
+            assert time.monotonic() < deadline, "Draft was not persisted"
+            time.sleep(.025)
+    with live(b, repo, 2, {"decision": "changes_requested", "comments": [line], "general_comment": general}):
+        assert b.js("$('commentCount').textContent==='2' && $('progressCount').textContent==='2/4'")
+        b.click("#submitReview")
+        assert b.js("$('comment').value") == general
+        assert b.js("$('pending').querySelector('.suggestion').textContent") == line["suggestion"]
+        assert b.js("$('pending').querySelector('.comment-link').textContent.endsWith('2–4')")
+        b.click("#send")
+    b.until("!document.body.dataset.live")
+    assert b.js("!doc.querySelector('button.ln') && !doc.querySelector('.line-note')")
+    path = repo / "a.rs"
+    path.write_text(path.read_text().replace("new, keep, right", "fixed, keep, right"))
+    subprocess.run(["git", "-C", repo, "restore", "d.rs"], check=True)
+    (repo / "extra.rs").write_text("one\ntwo\n")
+    suggestion = dict(path="a.rs", side="new", line=2, text="", suggestion="")
+    with live(b, repo, 2, {"decision": "changes_requested", "comments": [suggestion]}):
+        assert b.js("$('commentCount').hidden && !$('comment').value && $('progressCount').textContent==='1/4'")
+        assert b.js("!$('round').hidden")
+        b.click("#since")
+        b.until("sinceReview")
+        assert b.js("files.map(f=>f.path)") == ["a.rs", "d.rs", "extra.rs"]
+        b.file("d.rs")
+        assert b.js("active.after[5000].includes('= 0') && active.before[5000].includes('= 1')")
+        b.file("a.rs")
+        assert b.js("active.before[1].includes('new,') && active.after[1].includes('fixed,')")
+        assert b.js("!doc.querySelector('button[data-side=old]')")
+        b.click('.row[data-new="2"] button[data-side=new]')
+        b.click(".toggle-suggestion")
+        b.write(".suggestion-input", "")
+        b.click(".save-comment")
+        b.click("#full")
+        assert b.js("active.before[1].includes('old,') && !!doc.querySelector('.suggestion')")
+        b.click("#submitReview")
+        assert b.js("$('send').textContent === t('requestChanges')")
+        b.click("#send")
+    with live(b, repo, 3, dict(decision="cancelled"), extra=("--no-history",)):
+        assert b.js("$('round').hidden && $('commentCount').hidden && $('progressCount').textContent==='0/4'")
+        b.click("#submitReview")
+        b.click("#cancelReview")
+
+    (repo / "b.rs").unlink()
+    (repo / "extra.rs").unlink()
+    with live(b, repo, 0, dict(decision="approved", comments=[])):
+        b.click("#since")
+        b.until("sinceReview")
+        assert b.js("files.map(f=>[f.path,f.kind])") == [["b.rs", "D"], ["extra.rs", "D"]]
+        b.click("#submitReview")
+        assert b.js("!$('reviewScope').hidden")
+        b.click("#send")
+    subprocess.run(["git", "-C", repo, "restore", "b.rs"], check=True)
+    with live(b, repo, 3, dict(decision="cancelled")):
+        b.click("#since")
+        b.until("sinceReview")
+        assert b.js("files.length===1 && active.kind==='A' && active.path==='b.rs'")
+        assert b.js("active.after[0]==='fn blank() {}' && !doc.querySelector('button.ln')")
+        b.click("#submitReview")
+        b.click("#cancelReview")
+
+
+def many_files(b, repo):
+    folder = repo / "many"
+    folder.mkdir()
+    for i in range(300):
+        (folder / f"{i:03}.txt").write_text(f"number {i}, number {i}\n")
+    report = repo.parent / "many.html"
+    subprocess.run([TRENCH, "-C", repo, "-u", "--no-open", "-o", report, "--", "many"], check=True)
+    b.load(report.as_uri())
+    assert b.js("visible.length===300 && tree.querySelectorAll('.file').length<140")
+    b.key("F7", 8)
+    b.expect("many/299.txt")
+    assert b.js("tree.querySelector('.selected').dataset.file==='299' && tree.scrollTop>0")
+    b.key("F7")
+    b.expect("many/000.txt")
+    b.js("tree.scrollTop=tree.scrollHeight")
+    b.until("!!tree.querySelector('[data-file=\"299\"]')")
+    b.click('[data-file="299"]')
+    b.expect("many/299.txt")
+    b.key("KeyF", CTRL)
+    b.write("#findText", "number")
+    b.key("Enter")
+    assert b.js("matchIndex===1 && inFile.length===2 && inFile[1].pos===12")
+    b.key("Enter", 8)
+    assert b.js("matchIndex===0")
+    b.key("KeyF", CTRL | 8)
+    assert b.js("document.activeElement===$('q')")
+    b.write("#q", "number")
+    b.key("Enter", 8)
+    assert b.js("results.length===300 && tree.querySelector('.picked').dataset.file==='299'")
+    with live(b, repo, 1, extra=("--no-history", "--", "many")):
+        b.click("#submitReview")
+        (folder / "299.txt").write_text("changed after opening\n")
+        b.click("#send")
+    b.until("!document.body.dataset.live")
+    assert b.js("$('outcome').dataset.msg==='stale'")
+    assert all("409" in log["message"] for log in b.request("/log", {"type": "browser"}))
 
 
 if __name__ == "__main__":
@@ -366,4 +610,9 @@ if __name__ == "__main__":
         offline(browser, repo)
         line_comments(browser, repo)
         review(browser, repo)
+        big = Path(tmp) / "changes"
+        workload(big)
+        large_diff(browser, big)
+        saved_reviews(browser, big)
+        many_files(browser, big)
         print("Browser checks passed")

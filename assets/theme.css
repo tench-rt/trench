@@ -80,7 +80,7 @@ strong {font-weight:600}
 #filters button {font-size:11px; font-weight:550; color:#b0bbca; min-height:23px}
 #filters button[aria-pressed=true] {color:#a7e8dc}
 #filters .tag {font:600 11px var(--mono)}
-#tree {overflow:auto; flex:1; padding:0 6px 12px; min-height:0}
+#tree {overflow:auto; overflow-anchor:none; flex:1; padding:0 6px 12px; min-height:0}
 #tree button {justify-content:flex-start; text-align:left; height:27px; min-height:27px;
   min-width:100%; width:max-content; padding-right:7px; gap:5px; line-height:1.25}
 .dir {color:#c8cfda}
@@ -188,10 +188,11 @@ footer span {white-space:nowrap; text-overflow:ellipsis; overflow:hidden}
 dialog {width:min(380px,95vw); padding:4px; border-radius:10px; background:var(--panel);
   border:1px solid #444d5e; color:var(--fg); box-shadow:0 10px 60px #0007}
 dialog::backdrop {background:#08090b80}
+#help {width:min(480px,95vw)}
 #bindings {padding:4px 16px 12px}
 #bindings div {display:flex; align-items:center; justify-content:space-between; gap:12px;
   min-height:36px; border-top:1px solid #343943; color:#c2ccda}
-kbd {font:12px var(--mono); background:#343b46; padding:3px 6px; border-radius:4px; white-space:nowrap}
+kbd {font:12px var(--mono); background:#343b46; padding:3px 6px; border-radius:4px; text-align:right}
 @media (max-width:1080px) {
   :root {--side:255px; --font:13px}
   .keys, .tab small {display:none}
@@ -246,6 +247,7 @@ kbd {font:12px var(--mono); background:#343b46; padding:3px 6px; border-radius:4
 #comment, .review-card textarea {display:block; width:100%; resize:vertical; font:inherit; line-height:1.55; padding:9px;
   background:var(--bg); border:1px solid #49515e; border-radius:5px; margin:6px 0 9px; color:var(--fg)}
 #decisionHint {color:var(--dim); line-height:1.45; margin:0 0 16px}
+#reviewScope {margin:0 0 12px; color:#ffda99; line-height:1.45}
 #cancelReview {color:var(--dim)}
 #outcome {color:var(--accent); overflow:hidden; text-overflow:ellipsis; white-space:nowrap}
 #outcome.minus {color:var(--red)}
@@ -265,6 +267,15 @@ button.ln:hover {color:var(--accent)}
 .review-card .actions {justify-content:flex-end; color:var(--dim); font-size:12px}
 .review-card .comment-link {color:var(--accent); flex:0 1 auto; padding:0; display:block; overflow:hidden; text-overflow:ellipsis}
 .review-card p {margin:2px 0; white-space:pre-wrap; overflow-wrap:anywhere}
+.review-card .toggle-suggestion {margin-right:auto; color:var(--blue)}
+.review-card .suggestion, .review-card .suggestion-input {
+  font:12px/1.5 var(--mono); white-space:pre-wrap; overflow-wrap:anywhere; tab-size:4;
+  color:#b9e8cc; background:#172e28; border-left:2px solid var(--green); padding:7px; margin:5px 0;
+}
+.review-card .suggestion-input {width:100%; min-height:65px}
+.review-card .suggestion-input[hidden] {display:none}
+.line-note .review-card .actions {flex-wrap:wrap}
+button.ln.in-range {background:#315565; color:#d5f8ee; box-shadow:inset -3px 0 var(--accent)}
 .line-note .review-card.old {border-left:3px solid var(--red)}
 .line-note .review-card.new {border-left:3px solid var(--green)}
 @media (max-width:740px) {
@@ -307,3 +318,44 @@ button.ln:hover {color:var(--accent)}
 #definitions code {max-width:100%; color:var(--fg); overflow:hidden; text-overflow:ellipsis}
 #help {width:min(510px,95vw)}
 #bindings kbd {white-space:normal; text-align:right}
+
+/* Review progress and search */
+#progress {font:11px var(--mono); gap:3px; padding:0 4px; min-height:24px}
+#progress svg, #fileViewed svg {width:15px}
+#round {flex:none; margin:0 11px 9px}
+#round button {flex:1; padding-inline:4px}
+.file-row {display:flex; min-width:100%; width:max-content; height:27px}
+#tree .file-row .file {min-width:0; flex:1; padding-right:3px}
+#tree .file-row .tick {min-width:25px; width:25px; padding:0; justify-content:center; color:var(--dim)}
+#tree .tick svg {width:14px}
+#tree .tick[aria-pressed=true] {color:var(--accent); background:transparent}
+.file-row:has(.tick[aria-pressed=true]) .file:not(.selected) {opacity:.65}
+@media (hover:hover) {
+  #tree .file-row:not(:hover):not(:focus-within) .tick[aria-pressed=false] {opacity:0}
+}
+#tree .result.picked {background:#38404f; color:var(--fg)}
+#resultBar, #findBar {display:flex; align-items:center; gap:3px; color:var(--dim); font-size:12px; flex:none}
+#resultBar {margin:3px 11px -4px}
+#resultCount {margin-right:auto; overflow:hidden; text-overflow:ellipsis; white-space:nowrap}
+#findBar {min-height:36px; border-bottom:1px solid var(--border); background:var(--panel); padding:3px 8px}
+#findText, #findSide {font:inherit; border:1px solid #404956; border-radius:4px; color:var(--fg);
+  background:var(--bg); min-height:26px; padding:2px 6px}
+#findText {flex:1; max-width:32em}
+#findSide {max-width:33%; min-width:0}
+#findCount {font:11px var(--mono); text-align:center; min-width:46px; white-space:nowrap}
+#resultBar button, #findBar button {padding:0 4px; min-height:24px}
+#findBar svg, #resultBar svg {width:15px}
+#doc .chunk {display:flow-root}
+::highlight(match) {background:#f8cc79; color:#191c21}
+.tools, .crumb, aside .heading {overflow-x:auto; scrollbar-width:thin}
+.crumb #path {min-width:20px}
+@media(max-width:540px) {
+  #findSide {max-width:22%}
+  #findBar {padding-inline:3px; gap:2px}
+  #findBar button {padding:0 2px}
+  .crumb {gap:3px}
+  .tools {padding-inline:1px}
+  .tools .switch button {padding-inline:4px}
+  aside .heading {padding-inline:8px; gap:2px}
+  aside .heading button {padding-inline:4px}
+}

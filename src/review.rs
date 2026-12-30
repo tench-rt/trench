@@ -1,11 +1,13 @@
 // One private loopback URL per review. Only the waiting process consumes the decision.
 use crate::{
-    Options, git, open,
+    Options, git,
+    history::{History, Progress},
+    open,
     report::{self, Snapshot},
 };
 use anyhow::{Context, Result, bail, ensure};
 use serde::{Deserialize, Serialize};
-use std::io::{Read, Write};
+use std::io::{BufWriter, Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::process::ExitCode;
 use std::time::Duration;
@@ -19,16 +21,24 @@ enum Side {
 
 #[derive(Debug, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
-struct LineComment {
+pub struct LineComment {
     path: String,
     side: Side,
     line: usize,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    end_line: Option<usize>,
     text: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    suggestion: Option<String>,
 }
 
 impl LineComment {
-    fn valid(&self, snapshot: &Snapshot) -> bool {
-        if self.text.trim().is_empty() || self.line == 0 {
+    pub fn valid(&self, snapshot: &Snapshot) -> bool {
+        let last = self.end_line.unwrap_or(self.line);
+        if self.line == 0
+            || last < self.line
+            || (self.text.trim().is_empty() && self.suggestion.is_none())
+        {
             return false;
         }
         snapshot.files.iter().any(|file| {
@@ -39,12 +49,12 @@ impl LineComment {
                 Side::Old => {
                     file.kind != 'A'
                         && file.from.as_ref().unwrap_or(&file.path) == &self.path
-                        && self.line <= file.before.len()
+                        && last <= file.before.len()
                 }
                 Side::New => {
                     file.kind != 'D'
                         && file.path == self.path
-                        && self.line
+                        && last
                             <= file
                                 .edits
                                 .iter()
@@ -126,6 +136,12 @@ enum Request {
         old: bool,
         paths: Vec<String>,
     },
+    Save {
+        save: Progress,
+    },
+    Previous {
+        previous: bool,
+    },
     Submit(Decision),
 }
 
@@ -182,24 +198,55 @@ impl Session {
     }
 }
 
-fn respond(mut stream: TcpStream, status: &str, mime: &str, body: &str) -> std::io::Result<()> {
+fn headers(mut out: impl Write, status: &str, mime: &str) -> std::io::Result<()> {
     write!(
-        stream,
+        out,
         "HTTP/1.1 {status}\r\n\
         Content-Type: {mime}; charset=utf-8\r\n\
         Cache-Control: no-store\r\n\
         Referrer-Policy: no-referrer\r\n\
         Content-Security-Policy: frame-ancestors 'none'\r\n\
         X-Content-Type-Options: nosniff\r\n\
-        Connection: close\r\n\
-        Content-Length: {}\r\n\r\n{body}",
-        body.len()
+        Connection: close\r\n"
     )
+}
+
+fn respond(mut stream: TcpStream, status: &str, mime: &str, body: &str) -> std::io::Result<()> {
+    headers(&mut stream, status, mime)?;
+    write!(stream, "Content-Length: {}\r\n\r\n{body}", body.len())
+}
+
+// Each connection serves one response. Stream the report straight to the
+// browser so we don't hold two copies in memory while waiting for the user.
+fn page(
+    stream: TcpStream,
+    snapshot: &Snapshot,
+    wait: bool,
+    history: Option<&History>,
+) -> Result<()> {
+    let seed = history
+        .map(History::seed)
+        .unwrap_or_else(|| serde_json::json!({"disabled": true}));
+    let mut out = BufWriter::with_capacity(64 * 1024, stream);
+    headers(&mut out, "200 OK", "text/html")?;
+    out.write_all(b"\r\n")?;
+    report::write_page(
+        &mut out,
+        snapshot,
+        Some(if wait { "wait" } else { "project" }),
+        &seed,
+    )?;
+    out.flush()?;
+    Ok(())
 }
 
 pub fn run(opt: &Options, snapshot: &Snapshot) -> Result<ExitCode> {
     ensure!(!snapshot.files.is_empty(), "No differences to review");
-    let html = report::render_page(snapshot, Some(if opt.wait { "wait" } else { "project" }))?;
+    let mut history = if opt.no_history {
+        None
+    } else {
+        History::open(opt, snapshot).ok()
+    };
     let listener = TcpListener::bind(("127.0.0.1", 0)).context("Cannot start local review")?;
     let mut secret = [0; 24];
     getrandom::fill(&mut secret)?;
@@ -219,7 +266,7 @@ pub fn run(opt: &Options, snapshot: &Snapshot) -> Result<ExitCode> {
         });
     }
     for connection in listener.incoming() {
-        let stream = connection?;
+        let mut stream = connection?;
         // Browsers can open speculative connections without sending a request.
         // Don't let those reserve the full read timeout ahead of a submission.
         stream.set_read_timeout(Some(Duration::from_millis(200)))?;
@@ -230,7 +277,31 @@ pub fn run(opt: &Options, snapshot: &Snapshot) -> Result<ExitCode> {
         stream.set_write_timeout(Some(Duration::from_secs(15)))?;
         match session.read(&stream) {
             Ok(Request::Page) => {
-                let _ = respond(stream, "200 OK", "text/html", &html);
+                let _ = page(stream, snapshot, opt.wait, history.as_ref());
+            }
+            Ok(Request::Save { save }) if save.valid(snapshot, opt.wait) => {
+                let status = match history.as_mut() {
+                    Some(history) => {
+                        if history.save(save).is_ok() {
+                            "200 OK"
+                        } else {
+                            "500 Storage error"
+                        }
+                    }
+                    None => "400 Bad Request",
+                };
+                let _ = respond(stream, status, "text/plain", "");
+            }
+            Ok(Request::Previous { previous: true }) if opt.wait => {
+                if let Some(file) = history.as_mut().and_then(History::previous) {
+                    if headers(&mut stream, "200 OK", "application/json").is_ok()
+                        && stream.write_all(b"Content-Encoding: gzip\r\n\r\n").is_ok()
+                    {
+                        let _ = std::io::copy(file, &mut stream);
+                    }
+                } else {
+                    let _ = respond(stream, "404 Not Found", "text/plain", "");
+                }
             }
             Ok(Request::Lookup { old, paths }) => match git::source(opt, snapshot, old, &paths) {
                 Ok(file) => {
@@ -255,6 +326,15 @@ pub fn run(opt: &Options, snapshot: &Snapshot) -> Result<ExitCode> {
                     }
                 }
                 if opt.wait {
+                    if let Some(history) = &mut history {
+                        let remember = matches!(
+                            decision,
+                            Decision::ChangesRequested { .. } | Decision::Approved { .. }
+                        );
+                        if let Err(error) = history.finish(snapshot, remember) {
+                            eprintln!("Could not update local review history: {error}");
+                        }
+                    }
                     println!("{}", serde_json::to_string(&decision)?);
                 }
                 let _ = respond(stream, "200 OK", "text/plain", "");
@@ -326,6 +406,11 @@ mod tests {
             post(r#"{"decision":"unknown"}"#),
             post(r#"{"decision":"approved","command":"foo"}"#),
             post(r#"{"decision":"approved","paths":["a"],"old":true}"#),
+            post(r#"{"decision":"approved","comments":[],"previous":true}"#),
+            post(
+                r#"{"decision":"approved","comments":[],"save":{"viewed":[],"notes":[],"general":""}}"#,
+            ),
+            post(r#"{"save":{"viewed":[],"notes":[],"general":"","decision":"approved"}}"#),
             post("{}"),
         ] {
             assert!(session.read(bad.as_bytes()).is_err(), "{bad}");
@@ -386,7 +471,9 @@ mod tests {
                 path: path.into(),
                 side,
                 line,
+                end_line: None,
                 text: "question?".into(),
+                suggestion: None,
             }
             .valid(&snapshot)
         };
@@ -398,6 +485,34 @@ mod tests {
         assert!(!valid("after.rs", Side::Old, 1));
         assert!(!valid("after.rs", Side::New, 0));
         assert!(!valid("elsewhere.rs", Side::New, 1));
+    }
+
+    #[test]
+    fn ranges_cannot_extend_past_the_selected_side_or_run_backwards() -> Result<()> {
+        let snapshot = Snapshot {
+            files: vec![report::File {
+                kind: 'M',
+                path: "f".into(),
+                before: vec!["a".into(), "b".into()],
+                edits: vec![report::Edit(1, 1, vec!["x".into(), "y".into()])],
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        let mut note: LineComment = serde_json::from_str(
+            r#"{"path":"f","side":"new","line":2,"end_line":3,"text":"","suggestion":"  x\n  y "}"#,
+        )?;
+        assert!(note.valid(&snapshot));
+        note.side = Side::Old;
+        assert!(!note.valid(&snapshot));
+        note.end_line = Some(1);
+        assert!(!note.valid(&snapshot));
+        note.end_line = None;
+        note.suggestion = None;
+        assert!(!note.valid(&snapshot));
+        note.suggestion = Some(String::new());
+        assert!(note.valid(&snapshot));
+        Ok(())
     }
 
     #[test]
@@ -419,6 +534,8 @@ mod tests {
             r#"{"decision":"changes_requested","comments":[{"path":"new.rs","side":"new","line":1,"text":"поправь\n\"x\""}]}"#,
             r#"{"decision":"changes_requested","comments":[],"general_comment":"Объясни\n\"y\""}"#,
             r#"{"decision":"changes_requested","comments":[{"path":"new.rs","side":"new","line":1,"text":"поправь"}],"general_comment":"Объясни"}"#,
+            r#"{"decision":"changes_requested","comments":[{"path":"new.rs","side":"new","line":1,"text":"","suggestion":""}]}"#,
+            r#"{"decision":"changes_requested","comments":[{"path":"new.rs","side":"new","line":1,"text":"try","suggestion":"  x\n  y "}]}"#,
         ] {
             let Request::Submit(decision) = session().read(post(body).as_bytes())? else {
                 panic!()

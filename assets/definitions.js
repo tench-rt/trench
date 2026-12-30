@@ -15,13 +15,18 @@ const indexes = new WeakMap();
 let historyStack = [];
 let contextId = -1;
 
-function declarations(file, old) {
+function declarations(file, old, wanted) {
   const lines = sideLines(file,old);
-  if (indexes.has(lines)) return indexes.get(lines);
+  if (!wanted || file.note) return [];
+  const cached = indexes.get(lines);
+  const selective = lines.length > 2000;
+  if (cached && (!selective || cached.has(wanted))) return cached.get(wanted) || [];
+  if (!lines.some(line=>line.includes(wanted))) return [];
   const type = fileType(sidePath(file,old));
-  const names = new Map();
+  if (!type.comments) return [];
+  const names = cached || new Map();
   indexes.set(lines,names);
-  if (!type.comments || file.note) return names;
+  names.set(wanted,[]);
   const patterns = [];
   if (type.name === 'Rust') {
     patterns.push(/\b(?:fn|struct|enum|trait|type|mod|union|macro_rules!|static(?:\s+mut)?|const(?!\s+fn\b)|let(?:\s+mut)?)\s+(?:r#)?([\p{ID_Continue}]+)/gu);
@@ -43,6 +48,10 @@ function declarations(file, old) {
   let end = '';
   for (const [i,raw] of lines.entries()) {
     if (raw.length > 4096) continue;
+    // On large files index just the requested name. Still process comment
+    // boundaries so a declaration inside a block comment stays invisible.
+    if (selective && !end && !raw.includes(wanted) && !raw.includes('/*') &&
+        !(type.name==='Python' && (raw.includes('"""') || raw.includes("'''")))) continue;
     // Keep offsets intact while ignoring quoted text and comment blocks.
     let line = raw;
     if (end) {
@@ -60,12 +69,13 @@ function declarations(file, old) {
     for (const pattern of patterns) {
       for (const match of line.matchAll(pattern)) {
         const name = match[1], column = match.index + match[0].length - name.length;
+        if (selective && name!==wanted) continue;
         if (!names.has(name)) names.set(name,[]);
         names.get(name).push({file,old,line:i+1,column});
       }
     }
   }
-  return names;
+  return names.get(wanted);
 }
 
 // Only resolve repository-relative paths. Never ask the browser to open a file URL.
@@ -203,7 +213,7 @@ async function importedFile(paths, old) {
   for (const f of files) if (f.kind !== (old ? 'A' : 'D')) available.set(sidePath(f,old),f);
   const first = candidates.findIndex(path => available.has(path));
   const known = available.get(candidates[first]);
-  if (first === 0 || !document.body.dataset.live || !candidates.length) return known;
+  if (first === 0 || !document.body.dataset.live || !candidates.length || (sinceReview && old)) return known;
   const reply = await postReview({paths:first < 0 ? candidates : candidates.slice(0,first),old});
   if (!reply.ok) throw new Error();
   const result = await reply.json();
@@ -211,7 +221,7 @@ async function importedFile(paths, old) {
   const [path,text] = result;
   const lines = text ? text.replace(/\n$/,'').split(/\r?\n/) : [];
   return {path,contextOld:old,index:contextId--,kind:'context',type:fileType(path),
-    name:path.split('/').pop(),before:lines,after:lines,changes:[],expanded:new Set(),
+    name:path.split('/').pop(),before:lines,after:lines,changes:[],expanded:[],
     scroll:0,left:0,change:0,add:0,del:0};
 }
 
@@ -266,7 +276,7 @@ async function goToDefinition(token) {
     } catch { return notifyDefinition('unavailable'); }
     if (!token.isConnected) return;
     if (source && !source.note) {
-      matches = declarations(source,old).get(target.name) || [];
+      matches = declarations(source,old,target.name);
       if (!matches.length && source !== file) matches = [{file:source,old,line:1}];
     }
   }
@@ -274,7 +284,7 @@ async function goToDefinition(token) {
     const family = path => fileType(path).name.replace(/^(JavaScript|TypeScript|Vue)$/,'JS').replace(/^C\+\+$/,'C');
     const language = family(sidePath(file,old));
     const pool = [file,...files.filter(f => f !== file && family(sidePath(f,old)) === language)];
-    matches = pool.flatMap(f => declarations(f,old).get(name) || []);
+    matches = pool.flatMap(f => declarations(f,old,name));
   }
   if (!matches.length) return notifyDefinition(target && !document.body.dataset.live ? 'outside' : 'missing');
   function visit(location) {

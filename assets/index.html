@@ -33,13 +33,23 @@
       <div class="heading">
         <strong data-msg="changes"></strong><span id="count"></span>
         <div class="space"></div>
+        <button id="progress" data-icon="check" data-title="remaining" aria-pressed="false"><span id="progressCount"></span></button>
         <button id="expand" data-icon="expand" data-title="expand"></button>
         <button id="collapse" data-icon="collapse" data-title="collapse"></button>
+      </div>
+      <div id="round" class="switch" hidden>
+        <button id="full" data-msg="fullDiff" aria-pressed="true"></button>
+        <button id="since" data-msg="since" aria-pressed="false"></button>
       </div>
       <div class="query">
         <span data-icon="search"></span>
         <input id="q" type="search" spellcheck="false" autocomplete="off">
         <button id="clear" data-icon="close" data-title="clear"></button>
+      </div>
+      <div id="resultBar" hidden>
+        <span id="resultCount" role="status"></span>
+        <button id="resultPrev" data-icon="up" data-title="prevHit"></button>
+        <button id="resultNext" data-icon="down" data-title="nextHit"></button>
       </div>
       <div id="filters"></div>
       <div id="tree"></div>
@@ -63,6 +73,7 @@
         <div id="previewControls" hidden></div>
         <span class="space"></span>
         <span id="stats"></span>
+        <button id="ignore" data-icon="space" data-title="ignore" aria-pressed="false"></button>
         <button id="fold" data-icon="collapse" data-title="fold"></button>
         <button id="wrap" data-icon="wrap" data-title="wrap"></button>
         <span class="sep optional"></span>
@@ -73,7 +84,21 @@
         <button id="returnToUse" data-icon="back" data-title="returnToUse" hidden></button>
         <div id="path"></div><button id="copy" data-icon="copy" data-title="copy"></button>
         <span class="space"></span>
+        <button id="fileViewed" data-icon="check" data-title="viewed"></button>
+        <button id="fileSearch" data-icon="search" data-title="fileSearch"></button>
         <button id="definition" data-icon="definition" data-title="definition">F12</button>
+      </div>
+      <div id="findBar" hidden>
+        <input id="findText" type="search" autocomplete="off" spellcheck="false">
+        <select id="findSide">
+          <option value="both" data-msg="both"></option>
+          <option value="new" data-msg="after"></option>
+          <option value="old" data-msg="before"></option>
+        </select>
+        <span id="findCount" role="status"></span>
+        <button id="findPrev" data-icon="up" data-title="prevHit"></button>
+        <button id="findNext" data-icon="down" data-title="nextHit"></button>
+        <button id="findClose" data-icon="close" data-title="close"></button>
       </div>
       <div id="definitionHint" role="status" hidden></div>
       <div id="versions"></div>
@@ -112,12 +137,17 @@
     <div class="heading"><strong data-msg="keys"></strong><span class="space"></span><button id="dismiss" data-icon="close" data-title="close"></button></div>
     <div id="bindings"></div>
   </dialog>
+  <script id="resume" type="application/json">/* RESUME */</script>
   <script id="snapshot" type="application/json">/* SNAPSHOT */</script>
   <script>
     "use strict";
     /* LANGUAGES */
     /* PREVIEWS */
     /* DEFINITIONS */
+    /* DIFF */
+    /* WINDOW */
+    /* SEARCH */
+    /* ROUNDS */
     /* REVIEW */
     /* VIEWER */
   </script>

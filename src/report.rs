@@ -4,6 +4,10 @@ use serde::Serialize;
 
 #[derive(Default, PartialEq, Serialize)]
 pub struct Snapshot {
+    #[serde(skip)]
+    pub root: std::path::PathBuf,
+    #[serde(skip)]
+    pub branch: String,
     pub project: String,
     pub left: String,
     pub right: String,
@@ -25,6 +29,7 @@ fn downloadable_patch<S: serde::Serializer>(
 
 #[derive(Default, PartialEq, Serialize)]
 pub struct File {
+    pub id: String,
     pub path: String,
     pub from: Option<String>,
     pub kind: char,
@@ -116,13 +121,44 @@ impl File {
     }
 }
 
+// Stream the snapshot into the output and escape script boundaries without
+// retaining separate copies of the unescaped JSON, escaped JSON and HTML.
+struct ScriptData;
+
+impl serde_json::ser::Formatter for ScriptData {
+    fn write_string_fragment<W: ?Sized + std::io::Write>(
+        &mut self,
+        writer: &mut W,
+        fragment: &str,
+    ) -> std::io::Result<()> {
+        let mut parts = fragment.split('<');
+        writer.write_all(parts.next().unwrap().as_bytes())?;
+        for part in parts {
+            writer.write_all(br"\u003c")?;
+            writer.write_all(part.as_bytes())?;
+        }
+        Ok(())
+    }
+}
+
+#[cfg(test)]
 pub fn render(snapshot: &Snapshot) -> Result<String> {
     render_page(snapshot, None)
 }
 
-pub fn render_page(snapshot: &Snapshot, live: Option<&str>) -> Result<String> {
-    // The payload goes into a script data block. File contents may contain closing tags.
-    let json = serde_json::to_string(snapshot)?.replace('<', "\\u003c");
+#[cfg(test)]
+fn render_page(snapshot: &Snapshot, live: Option<&str>) -> Result<String> {
+    let mut buffer = Vec::new();
+    write_page(&mut buffer, snapshot, live, &serde_json::json!({}))?;
+    Ok(String::from_utf8(buffer)?)
+}
+
+pub fn write_page(
+    mut writer: impl std::io::Write,
+    snapshot: &Snapshot,
+    live: Option<&str>,
+    seed: &serde_json::Value,
+) -> Result<()> {
     let mut template = include_str!("../assets/index.html").to_string();
     if let Some(mode) = live {
         template = template
@@ -131,20 +167,37 @@ pub fn render_page(snapshot: &Snapshot, live: Option<&str>) -> Result<String> {
                 "default-src 'none'; connect-src 'self';",
             )
             .replace("<body>", &format!("<body data-live=\"{mode}\">"))
+            .replace("/* ROUNDS */", include_str!("../assets/rounds.js"))
             .replace("<!-- REVIEW -->", include_str!("../assets/review.html"))
             .replace("/* REVIEW */", include_str!("../assets/review.js"));
     }
-    Ok(template
+    let template = template
         .replace("/* STYLE */", include_str!("../assets/theme.css"))
         .replace("/* PREVIEW_STYLE */", include_str!("../assets/preview.css"))
         .replace("/* LANGUAGES */", include_str!("../assets/languages.js"))
         .replace("/* PREVIEWS */", include_str!("../assets/preview.js"))
+        .replace("/* DIFF */", include_str!("../assets/diff.js"))
+        .replace("/* WINDOW */", include_str!("../assets/window.js"))
+        .replace("/* SEARCH */", include_str!("../assets/search.js"))
         .replace(
             "/* DEFINITIONS */",
             include_str!("../assets/definitions.js"),
         )
-        .replace("/* VIEWER */", include_str!("../assets/viewer.js"))
-        .replacen("/* SNAPSHOT */", &json, 1))
+        .replace("/* VIEWER */", include_str!("../assets/viewer.js"));
+    let (header, rest) = template.split_once("/* RESUME */").unwrap();
+    let (middle, footer) = rest.split_once("/* SNAPSHOT */").unwrap();
+    writer.write_all(header.as_bytes())?;
+    seed.serialize(&mut serde_json::Serializer::with_formatter(
+        &mut writer,
+        ScriptData,
+    ))?;
+    writer.write_all(middle.as_bytes())?;
+    snapshot.serialize(&mut serde_json::Serializer::with_formatter(
+        &mut writer,
+        ScriptData,
+    ))?;
+    writer.write_all(footer.as_bytes())?;
+    Ok(())
 }
 
 #[cfg(test)]
@@ -174,6 +227,35 @@ mod tests {
         let html = render(&snap).unwrap();
         assert!(!html.contains("</script><img"));
         assert!(html.contains("\\u003c/script>"));
+    }
+
+    #[test]
+    fn draft_and_diff_cannot_end_their_script_or_replace_template_markers() -> Result<()> {
+        let value = "</script>/* SNAPSHOT */<img src=x>/* RESUME */<";
+        let snap = Snapshot {
+            project: value.into(),
+            ..Default::default()
+        };
+        let mut page = Vec::new();
+        write_page(
+            &mut page,
+            &snap,
+            Some("wait"),
+            &serde_json::json!({"general":value}),
+        )?;
+        let html = String::from_utf8(page)?;
+        for (id, key) in [("resume", "general"), ("snapshot", "project")] {
+            let data = html
+                .split_once(&format!("id=\"{id}\" type=\"application/json\">"))
+                .unwrap()
+                .1
+                .split_once("</script>")
+                .unwrap()
+                .0;
+            assert!(!data.contains('<'));
+            assert_eq!(serde_json::from_str::<serde_json::Value>(data)?[key], value);
+        }
+        Ok(())
     }
 
     #[test]
