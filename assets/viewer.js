@@ -21,6 +21,7 @@ const tree = $('tree'), tabs = $('tabs'), view = $('view'), doc = $('doc');
 const main = document.querySelector('main');
 const small = () => window.innerWidth <= 740;
 document.title = project + ' · Trench';
+for (const label of document.querySelectorAll('.project')) label.textContent = label.title = project;
 
 const icons = {
   branch: 'M6 3v12m0 0c0-6 12 0 12-9 M3 18a3 3 0 1 0 6 0a3 3 0 1 0-6 0M15 5a3 3 0 1 0 6 0a3 3 0 1 0-6 0',
@@ -117,7 +118,6 @@ function translate() {
   $('findSide').setAttribute('aria-label',t('side'));
   $('q').placeholder = t('search');
   $('q').setAttribute('aria-label', t('search'));
-  $('project').textContent = $('project').title = project;
   $('branch').innerHTML = icon('branch') + revision(snapshot.right,head);
   $('bindings').innerHTML = Object.entries(bindings).map(([k, v]) =>
     `<div>${t(k)}<kbd>${v}</kbd></div>`).join('');

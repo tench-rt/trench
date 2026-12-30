@@ -7,6 +7,7 @@ function postReview(payload, keepalive=false) {
 function initReview() {
   Object.assign(messages, {
     submitReview: ['Submit review', 'Отправить ревью'],
+    reviewShort: ['Review', 'Ревью'],
     approve: ['Approve', 'Одобрить'], requestChanges: ['Request changes', 'Запросить правки'],
     sendComment: ['Send comment', 'Отправить комментарий'],
     addComment: ['Comment on line', 'Комментарий к строке'],
