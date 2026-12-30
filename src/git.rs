@@ -91,7 +91,7 @@ fn comparison(root: &Path, opt: &Options, out: &mut Snapshot) -> Result<Vec<Stri
             out.merge_base = true;
         }
         out.right = label(b);
-        out.head = head[..8].into();
+        out.head = head.clone();
         args.push(head);
     } else if opt.staged {
         out.right = "Index".into();
@@ -99,7 +99,7 @@ fn comparison(root: &Path, opt: &Options, out: &mut Snapshot) -> Result<Vec<Stri
     } else {
         out.right = "Working tree".into();
     }
-    out.base = base[..8].into();
+    out.base = base.clone();
     if opt.staged {
         args.push(base)
     } else {
@@ -211,14 +211,7 @@ fn append(mut bytes: &[u8], out: &mut Snapshot) -> Result<()> {
         "Unexpected Git output. Check for unresolved conflicts"
     );
     let bytes = &bytes[1..];
-    if let Ok(patch) = std::str::from_utf8(bytes) {
-        if let Some(all) = &mut out.patch {
-            all.push_str(patch);
-        }
-    } else {
-        // A lossy patch must never be offered for download.
-        out.patch = None;
-    }
+    out.patch.extend_from_slice(bytes);
     let mut sections = bytes
         .split_inclusive(|&b| b == b'\n')
         .scan(0usize, |pos, line| {
@@ -341,7 +334,6 @@ pub fn collect(opt: &Options) -> Result<Snapshot> {
             .unwrap_or_default()
             .to_string_lossy()
             .into_owned(),
-        patch: Some(String::new()),
         ..Default::default()
     };
     let revs = comparison(&root, opt, &mut out)?;
@@ -371,6 +363,86 @@ pub fn collect(opt: &Options) -> Result<Snapshot> {
     Ok(out)
 }
 
+// Look up just the candidate paths supplied by the import resolver. The index
+// limits worktree reads to tracked regular files, even for relative imports.
+pub fn source(
+    opt: &Options,
+    snapshot: &Snapshot,
+    old: bool,
+    paths: &[String],
+) -> Result<Option<(String, String)>> {
+    const LIMIT: u64 = 2 * 1024 * 1024;
+    ensure!(
+        !paths.is_empty()
+            && paths.len() <= 64
+            && paths.iter().all(|path| {
+                !path.contains(['\\', ':', '\0'])
+                    && path.split('/').all(|part| {
+                        !matches!(part, "" | "." | "..") && !part.eq_ignore_ascii_case(".git")
+                    })
+            }),
+        "Invalid import path"
+    );
+    let root = PathBuf::from(query(&opt.repo, &["rev-parse", "--show-toplevel"])?);
+    let revision = if old { &snapshot.base } else { &snapshot.head };
+    let worktree = !old && revision.is_empty() && !opt.staged;
+    let mut list = git(&root);
+    list.arg("--literal-pathspecs");
+    if revision.is_empty() {
+        list.args(["ls-files", "--stage", "-z"]);
+    } else {
+        list.args(["ls-tree", "-z", revision]);
+    }
+    let entries = checked(list.arg("--").args(paths).output()?)?;
+    let mut entries = entries.as_slice();
+    let mut blobs = std::collections::HashMap::new();
+    while !entries.is_empty() {
+        let (info, path) = field(&mut entries)?
+            .split_once('\t')
+            .context("Invalid Git entry")?;
+        let fields: Vec<_> = info.split_ascii_whitespace().collect();
+        if matches!(fields[0], "100644" | "100755") && (!revision.is_empty() || fields[2] == "0") {
+            blobs.insert(
+                path,
+                if revision.is_empty() {
+                    fields[1]
+                } else {
+                    fields[2]
+                },
+            );
+        }
+    }
+    for path in paths {
+        let Some(id) = blobs.get(path.as_str()) else {
+            continue;
+        };
+        let bytes = if worktree {
+            let full = root.join(path);
+            let Ok(meta) = full.symlink_metadata() else {
+                continue;
+            };
+            if !meta.is_file()
+                || meta.len() > LIMIT
+                || full.canonicalize()? != root.canonicalize()?.join(path)
+            {
+                continue;
+            }
+            std::fs::read(full)?
+        } else {
+            if query(&root, &["cat-file", "-s", id])?.parse::<u64>()? > LIMIT {
+                continue;
+            }
+            checked(git(&root).args(["cat-file", "blob", id]).output()?)?
+        };
+        if !bytes.contains(&0)
+            && let Ok(text) = String::from_utf8(bytes)
+        {
+            return Ok(Some((path.clone(), text)));
+        }
+    }
+    Ok(None)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -386,6 +458,121 @@ mod tests {
             repo: root.into(),
             ..Default::default()
         }
+    }
+
+    #[test]
+    fn a_non_utf8_hunk_does_not_hide_later_binary_changes_from_review() -> Result<()> {
+        let dir = repo();
+        let root = dir.path();
+        std::fs::write(root.join("a.txt"), b"old")?;
+        std::fs::write(root.join("b.bin"), b"old\0")?;
+        checked(git(root).args(["add", "."]).output()?)?;
+        let opt = Options {
+            unstaged: true,
+            ..opts(root)
+        };
+        std::fs::write(root.join("a.txt"), b"\xff")?;
+        std::fs::write(root.join("b.bin"), b"first\0")?;
+        let shown = collect(&opt)?;
+        assert!(serde_json::to_value(&shown)?["patch"].is_null());
+        std::fs::write(root.join("b.bin"), b"second\0")?;
+        assert!(shown != collect(&opt)?);
+        Ok(())
+    }
+
+    #[test]
+    fn imports_use_the_requested_revision_index_or_worktree() -> Result<()> {
+        let dir = repo();
+        let root = dir.path();
+        let file = root.join("lib.rs");
+        let paths = ["missing.rs".into(), "lib.rs".into()];
+        std::fs::write(&file, "first")?;
+        checked(git(root).args(["add", "lib.rs"]).output()?)?;
+        checked(
+            git(root)
+                .args([
+                    "-c",
+                    "user.name=Test",
+                    "-c",
+                    "user.email=test@example.com",
+                    "commit",
+                    "-qm",
+                    "first",
+                ])
+                .output()?,
+        )?;
+        std::fs::write(&file, "second")?;
+        checked(git(root).args(["add", "lib.rs"]).output()?)?;
+        std::fs::write(&file, "third")?;
+        for (options, left, right) in [
+            (opts(root), "first", "third"),
+            (
+                Options {
+                    staged: true,
+                    ..opts(root)
+                },
+                "first",
+                "second",
+            ),
+            (
+                Options {
+                    unstaged: true,
+                    ..opts(root)
+                },
+                "second",
+                "third",
+            ),
+            (
+                Options {
+                    refs: vec!["HEAD..HEAD".into()],
+                    ..opts(root)
+                },
+                "first",
+                "first",
+            ),
+        ] {
+            let snapshot = collect(&options)?;
+            for (old, expected) in [(true, left), (false, right)] {
+                assert_eq!(
+                    source(&options, &snapshot, old, &paths)?,
+                    Some(("lib.rs".into(), expected.into()))
+                );
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn imports_require_tracked_regular_text_files_and_literal_paths() -> Result<()> {
+        let dir = repo();
+        let root = dir.path();
+        let opt = opts(root);
+        let snap = collect(&opt)?;
+        std::fs::write(root.join("private"), "hidden")?;
+        std::fs::write(root.join("binary.rs"), b"abc\0")?;
+        std::fs::write(root.join("large.rs"), vec![b'a'; 2 * 1024 * 1024 + 1])?;
+        checked(git(root).args(["add", "binary.rs", "large.rs"]).output()?)?;
+        for invalid in [
+            ".git/config",
+            "../lib.rs",
+            "/etc/passwd",
+            "a/../b",
+            ":(top)*",
+            "a\\b",
+        ] {
+            assert!(source(&opt, &snap, false, &[invalid.into()]).is_err());
+        }
+        for unavailable in ["private", "binary.rs", "large.rs", "*.rs"] {
+            assert!(source(&opt, &snap, false, &[unavailable.into()])?.is_none());
+        }
+        #[cfg(unix)]
+        {
+            let path = root.join("binary.rs");
+            std::fs::remove_file(&path)?;
+            std::os::unix::fs::symlink("private", &path)?;
+            assert!(source(&opt, &snap, false, &["binary.rs".into()])?.is_none());
+        }
+        Ok(())
     }
 
     #[test]
@@ -517,7 +704,7 @@ mod tests {
         })?;
         assert_eq!(out.files.len(), 1);
         assert_eq!(out.files[0].path, "one.rs");
-        assert!(!out.patch.unwrap().contains("two.rs"));
+        assert!(!std::str::from_utf8(&out.patch)?.contains("two.rs"));
         Ok(())
     }
 

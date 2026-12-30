@@ -2,7 +2,7 @@ use crate::media::Media;
 use anyhow::{Context, Result, ensure};
 use serde::Serialize;
 
-#[derive(Default, Serialize)]
+#[derive(Default, PartialEq, Serialize)]
 pub struct Snapshot {
     pub project: String,
     pub left: String,
@@ -11,10 +11,19 @@ pub struct Snapshot {
     pub head: String,
     pub merge_base: bool,
     pub files: Vec<File>,
-    pub patch: Option<String>,
+    #[serde(serialize_with = "downloadable_patch")]
+    pub patch: Vec<u8>,
 }
 
-#[derive(Default, Serialize)]
+// Keep the exact bytes for --wait, even when patch download is unavailable.
+fn downloadable_patch<S: serde::Serializer>(
+    bytes: &[u8],
+    serializer: S,
+) -> Result<S::Ok, S::Error> {
+    std::str::from_utf8(bytes).ok().serialize(serializer)
+}
+
+#[derive(Default, PartialEq, Serialize)]
 pub struct File {
     pub path: String,
     pub from: Option<String>,
@@ -108,13 +117,32 @@ impl File {
 }
 
 pub fn render(snapshot: &Snapshot) -> Result<String> {
+    render_page(snapshot, None)
+}
+
+pub fn render_page(snapshot: &Snapshot, live: Option<&str>) -> Result<String> {
     // The payload goes into a script data block. File contents may contain closing tags.
     let json = serde_json::to_string(snapshot)?.replace('<', "\\u003c");
-    Ok(include_str!("../assets/index.html")
+    let mut template = include_str!("../assets/index.html").to_string();
+    if let Some(mode) = live {
+        template = template
+            .replace(
+                "default-src 'none';",
+                "default-src 'none'; connect-src 'self';",
+            )
+            .replace("<body>", &format!("<body data-live=\"{mode}\">"))
+            .replace("<!-- REVIEW -->", include_str!("../assets/review.html"))
+            .replace("/* REVIEW */", include_str!("../assets/review.js"));
+    }
+    Ok(template
         .replace("/* STYLE */", include_str!("../assets/theme.css"))
         .replace("/* PREVIEW_STYLE */", include_str!("../assets/preview.css"))
         .replace("/* LANGUAGES */", include_str!("../assets/languages.js"))
         .replace("/* PREVIEWS */", include_str!("../assets/preview.js"))
+        .replace(
+            "/* DEFINITIONS */",
+            include_str!("../assets/definitions.js"),
+        )
         .replace("/* VIEWER */", include_str!("../assets/viewer.js"))
         .replacen("/* SNAPSHOT */", &json, 1))
 }
@@ -146,6 +174,19 @@ mod tests {
         let html = render(&snap).unwrap();
         assert!(!html.contains("</script><img"));
         assert!(html.contains("\\u003c/script>"));
+    }
+
+    #[test]
+    fn only_live_reports_can_contact_the_local_process() {
+        let snap = Snapshot::default();
+        let offline = render(&snap).unwrap();
+        assert!(!offline.contains("connect-src"));
+        assert!(!offline.contains("id=\"submitReview\""));
+        assert!(!offline.contains("fetch("));
+        let live = render_page(&snap, Some("wait")).unwrap();
+        assert!(live.contains("connect-src 'self'"));
+        assert!(live.contains("id=\"submitReview\""));
+        assert!(live.contains("<body data-live=\"wait\">"));
     }
 
     #[test]

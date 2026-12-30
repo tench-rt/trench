@@ -22,6 +22,7 @@
     <button data-icon="keys" id="shortcuts" data-title="keys"></button>
     <span class="sep"></span>
     <button id="download" data-title="download" data-icon="download">.diff</button>
+    <!-- REVIEW -->
   </header>
   <main>
     <nav>
@@ -68,7 +69,13 @@
         <button class="optional" data-icon="back" id="back" data-title="back"></button>
         <button class="optional" data-icon="forward" id="forward" data-title="forward"></button>
       </div>
-      <div class="crumb"><div id="path"></div><button id="copy" data-icon="copy" data-title="copy"></button></div>
+      <div class="crumb">
+        <button id="returnToUse" data-icon="back" data-title="returnToUse" hidden></button>
+        <div id="path"></div><button id="copy" data-icon="copy" data-title="copy"></button>
+        <span class="space"></span>
+        <button id="definition" data-icon="definition" data-title="definition">F12</button>
+      </div>
+      <div id="definitionHint" role="status" hidden></div>
       <div id="versions"></div>
       <section id="preview" hidden></section>
       <div id="view" tabindex="0"><div id="doc"></div></div>
@@ -88,6 +95,19 @@
     <span id="language"></span>
     <span id="branch"></span>
   </footer>
+  <div id="tabMenu" popover="manual" role="menu" tabindex="-1">
+    <button role="menuitem" data-msg="close"></button>
+    <button role="menuitem" data-msg="closeOthers"></button>
+    <button role="menuitem" data-msg="closeLeft"></button>
+    <button role="menuitem" data-msg="closeRight"></button>
+  </div>
+  <dialog id="chooser" aria-labelledby="chooserTitle">
+    <div class="heading">
+      <strong id="chooserTitle" data-msg="chooseDefinition"></strong><span class="space"></span>
+      <button id="dismissChooser" data-icon="close" data-title="close"></button>
+    </div>
+    <div id="definitions"></div>
+  </dialog>
   <dialog id="help">
     <div class="heading"><strong data-msg="keys"></strong><span class="space"></span><button id="dismiss" data-icon="close" data-title="close"></button></div>
     <div id="bindings"></div>
@@ -97,6 +117,8 @@
     "use strict";
     /* LANGUAGES */
     /* PREVIEWS */
+    /* DEFINITIONS */
+    /* REVIEW */
     /* VIEWER */
   </script>
 </body>

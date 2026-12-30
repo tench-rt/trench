@@ -1,0 +1,25 @@
+<div id="review">
+  <button id="submitReview" aria-haspopup="dialog">
+    <span data-msg="submitReview"></span><span id="commentCount" hidden></span>
+  </button>
+  <button id="finish" data-icon="close" data-title="finish"></button>
+  <output id="outcome" hidden></output>
+</div>
+<dialog id="response" aria-labelledby="responseTitle">
+  <div class="heading">
+    <strong id="responseTitle" data-msg="submitReview"></strong><span class="space"></span>
+    <button id="dismissResponse" data-icon="close" data-title="close"></button>
+  </div>
+  <div id="lineCommentsLabel" hidden>
+    <span data-msg="lineComments"></span> · <span id="lineCount"></span>
+  </div>
+  <div id="pending" role="group" aria-labelledby="lineCommentsLabel"></div>
+  <label for="comment" data-msg="generalComment"></label>
+  <textarea id="comment" rows="3" maxlength="4000" autofocus></textarea>
+  <p id="decisionHint" role="status"></p>
+  <div class="actions">
+    <button id="cancelReview" data-msg="cancelReview"></button>
+    <span class="space"></span>
+    <button id="send"></button>
+  </div>
+</dialog>

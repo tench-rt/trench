@@ -2,13 +2,13 @@ use data_encoding::BASE64;
 use serde::Serialize;
 use std::path::Path;
 
-#[derive(Serialize)]
+#[derive(PartialEq, Serialize)]
 pub struct Asset {
     pub size: usize,
     pub url: String,
 }
 
-#[derive(Serialize)]
+#[derive(PartialEq, Serialize)]
 pub struct Media {
     pub kind: &'static str,
     pub sides: [Option<Asset>; 2],
