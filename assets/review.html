@@ -1,13 +1,14 @@
 <div id="review">
   <button id="submitReview" aria-haspopup="dialog">
-    <span data-msg="submitReview"></span><span id="commentCount" hidden></span>
+    <span data-msg="submitReview"></span><span data-msg="reviewShort"></span><span id="commentCount" hidden></span>
   </button>
   <button id="finish" data-icon="close" data-title="finish"></button>
   <output id="outcome" hidden></output>
 </div>
 <dialog id="response" aria-labelledby="responseTitle">
   <div class="heading">
-    <strong id="responseTitle" data-msg="submitReview"></strong><span class="space"></span>
+    <strong id="responseTitle"><span data-msg="submitReview"></span> · <bdi class="project"></bdi></strong>
+    <span class="space"></span>
     <button id="dismissResponse" data-icon="close" data-title="close"></button>
   </div>
   <p id="reviewScope" data-msg="reviewScope" hidden></p>

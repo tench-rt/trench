@@ -155,6 +155,7 @@ def offline(b, repo):
     output = repo.parent / "report.html"
     subprocess.run([TRENCH, "-C", repo, "-u", "--no-open", "-o", output], check=True)
     b.load(output.as_uri())
+    assert b.js("$('project').innerText") == repo.name
     assert b.js("!$('submitReview') && !doc.querySelector('button.ln')")
     for name, side, shortcut, line in [("new_name", "last", None, 1),
                                        ("old_name", "first", "F12", 1),
@@ -260,6 +261,7 @@ def line_comments(b, repo):
         b.click('.row[data-new="1"] button[data-side=new]')
         b.write(".line-note textarea", expected[2]["text"])
         b.click("#submitReview")
+        assert b.js("document.querySelector('#responseTitle .project').innerText") == repo.name
         assert b.js("$('pending').children.length === 3")
         assert b.js("!$('lineCommentsLabel').hidden && $('lineCount').textContent === '3'")
         b.write("#comment", general)
@@ -331,6 +333,16 @@ def review(b, repo):
         b.click("#send")
 
     with live(b, repo, 0, {"decision": "approved", "comments": []}):
+        b.request("/goog/cdp/execute", {
+            "cmd": "Emulation.setDeviceMetricsOverride",
+            "params": {"width": 320, "height": 720, "deviceScaleFactor": 1, "mobile": False},
+        })
+        for _ in range(2):
+            b.click("#locale")
+            assert b.js("$('project').title") == repo.name
+            assert b.js("0 < $('project').clientWidth && $('project').scrollWidth <= $('project').clientWidth")
+            assert b.js("$('submitReview').getBoundingClientRect().right <= innerWidth")
+        b.request("/goog/cdp/execute", {"cmd": "Emulation.clearDeviceMetricsOverride", "params": {}})
         b.click("#submitReview")
         b.write("#comment", "    ")
         assert b.js("!$('send').classList.contains('request')")
@@ -605,7 +617,7 @@ def many_files(b, repo):
 
 if __name__ == "__main__":
     with tempfile.TemporaryDirectory() as tmp, chromium() as browser:
-        repo = Path(tmp) / "demo"
+        repo = Path(tmp) / "demo-app"
         fixture(repo)
         offline(browser, repo)
         line_comments(browser, repo)
